@@ -67,6 +67,24 @@ import type {
 type NavProp = NativeStackNavigationProp<RootStackParamList, "Recording">;
 type RouteProps = RouteProp<RootStackParamList, "Recording">;
 
+const parseTaskMetaFromDescription = (
+  rawDesc?: string | null
+): { cleanDesc: string | null; assigneeName: string | null; dueDate: string | null } => {
+  const txt = (rawDesc || "").trim();
+  if (!txt) return { cleanDesc: null, assigneeName: null, dueDate: null };
+  const m = txt.match(/^\[([^\]]+)\]\s*([\s\S]*)$/);
+  if (!m) return { cleanDesc: txt, assigneeName: null, dueDate: null };
+  const metaBlob = m[1];
+  const rest = m[2].trim();
+  const asg = metaBlob.match(/Phụ\s+trách\s*:\s*([^|]+)/i)?.[1]?.trim() || null;
+  const due = metaBlob.match(/Thời\s+hạn\s*:\s*([^|]+)/i)?.[1]?.trim() || null;
+  return {
+    cleanDesc: rest || null,
+    assigneeName: asg,
+    dueDate: due,
+  };
+};
+
 const RECORDING_OPTIONS: Audio.RecordingOptions = {
   android: {
     extension: ".wav",
@@ -226,14 +244,17 @@ export default function RecordingScreen(): React.JSX.Element {
               raw_transcript: meeting.raw_transcript ?? "",
               minutes: meeting.final_minutes ?? "",
               engine_used: currentEngine,
-              tasks: (meeting.tasks ?? []).map((t) => ({
-                title: t.title,
-                description: t.description ?? null,
-                assignee_name: null,
-                due_date: null,
-                id: t.id,
-                status: t.status,
-              })),
+              tasks: (meeting.tasks ?? []).map((t) => {
+                const parsed = parseTaskMetaFromDescription(t.description);
+                return {
+                  title: t.title,
+                  description: parsed.cleanDesc,
+                  assignee_name: parsed.assigneeName,
+                  due_date: parsed.dueDate,
+                  id: t.id,
+                  status: t.status,
+                };
+              }),
               processing_metadata: { engine_used: currentEngine },
             };
             setResult(finalResult);
@@ -297,14 +318,17 @@ export default function RecordingScreen(): React.JSX.Element {
         audio_file_url: meeting.audio_file_url ?? "",
         raw_transcript: meeting.raw_transcript ?? "",
         minutes: meeting.final_minutes ?? "",
-        tasks: (meeting.tasks ?? []).map((t) => ({
-          title: t.title,
-          description: t.description ?? null,
-          assignee_name: null,
-          due_date: null,
-          id: t.id,
-          status: t.status,
-        })),
+        tasks: (meeting.tasks ?? []).map((t) => {
+          const parsed = parseTaskMetaFromDescription(t.description);
+          return {
+            title: t.title,
+            description: parsed.cleanDesc,
+            assignee_name: parsed.assigneeName,
+            due_date: parsed.dueDate,
+            id: t.id,
+            status: t.status,
+          };
+        }),
         processing_metadata: {},
       };
       setResult(syntheticResult);
@@ -1639,25 +1663,105 @@ function ResultDashboard({
     }
   };
 
-  // Template Data State
-  const [docTitle, setDocTitle] = useState(meetingTitle || "Cuộc họp định kỳ");
+  // Helper chuẩn hóa tiêu đề & bóc tách cấu trúc Nghị định 30 (chống lồng đề mục La Mã kép & chống bịa metadata)
+  const NOT_MENTIONED_LABEL = "(Chưa đề cập trong bản ghi âm)";
+
+  const resolveDisplayTitle = useCallback((rawTitle: string, minutesText?: string, transcriptText?: string): string => {
+    const trimmed = (rawTitle || "").trim();
+    const tempNames = new Set(["demo", "test", "testing", "nhap", "nháp", "temp", "tmp", "untitled", "new", "moi", "mới", "cuộc họp mới"]);
+    const isTemp = !trimmed || tempNames.has(trimmed.toLowerCase()) || trimmed.length < 5;
+    if (isTemp) {
+      const source = `${transcriptText || ""}\n${minutesText || ""}`.slice(0, 12000);
+      const skipLineRe = /^(?:biên\s+bản\s+cuộc\s+họp|i+\.\s+|thời\s+gian\s*:|địa\s+điểm\s*:|chủ\s+trì\s*:|thư\s+ký\s*:)/i;
+      for (const rawLn of source.split("\n")) {
+        const ln = rawLn.replace(/\[\d{1,2}:\d{2}(?::\d{2})?\]/g, " ").replace(/[#*`_]/g, "").trim();
+        if (ln.length < 12 || skipLineRe.test(ln)) continue;
+        const topicMatch = ln.match(/((?:Phiên\s+khai\s+mạc|Kỳ\s+họp|Hội\s+nghị|Đại\s+hội|Phiên\s+họp)[^.\n;]{10,115})/i);
+        if (topicMatch && topicMatch[1]) {
+          let candidate = topicMatch[1].replace(/\s{2,}/g, " ").replace(/^[\s,.:;-]+|[\s,.:;-]+$/g, "");
+          if (candidate.length >= 12 && !/thông tin chung|nội dung diễn biến/i.test(candidate)) {
+            if (candidate.length > 110) {
+              candidate = candidate.slice(0, 107).replace(/\s+\S*$/, "") + "...";
+            }
+            return candidate.charAt(0).toUpperCase() + candidate.slice(1);
+          }
+        }
+      }
+    }
+    if (!trimmed) return "Biên bản cuộc họp";
+    return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+  }, []);
+
+  const parseMinutesSections = useCallback((text: string) => {
+    const meta = {
+      time: NOT_MENTIONED_LABEL,
+      location: NOT_MENTIONED_LABEL,
+      chair: NOT_MENTIONED_LABEL,
+      secretary: NOT_MENTIONED_LABEL,
+      attendees: NOT_MENTIONED_LABEL,
+    };
+    const lines = (text || "").split("\n").map((l) => l.trim()).filter(Boolean);
+    const reSec1 = /^(?:#+\s*|\*\*\s*)?I\.\s+/i;
+    const reSec2 = /^(?:#+\s*|\*\*\s*)?II\.\s+/i;
+    const reSec3 = /^(?:#+\s*|\*\*\s*)?III\.\s+/i;
+    const hasRoman = lines.some((l) => reSec1.test(l)) && lines.some((l) => reSec2.test(l) || reSec3.test(l));
+
+    const sec1Raw: string[] = [];
+    const sec2Lines: string[] = [];
+    const sec3Lines: string[] = [];
+
+    if (!hasRoman) {
+      sec2Lines.push(...lines);
+    } else {
+      let cur = 0;
+      for (const ln of lines) {
+        if (reSec1.test(ln)) { cur = 1; continue; }
+        if (reSec2.test(ln)) { cur = 2; continue; }
+        if (reSec3.test(ln)) { cur = 3; continue; }
+        if (cur === 1) sec1Raw.push(ln);
+        else if (cur === 3) sec3Lines.push(ln);
+        else sec2Lines.push(ln);
+      }
+    }
+
+    const sec1Extra: string[] = [];
+    const fieldPats: Array<[keyof typeof meta, RegExp]> = [
+      ["time", /^(?:[-*•]\s*|\d+\.\s*)?(?:\*\*)?(?:thời\s+gian(?:\s+họp)?)(?:\*\*)?\s*:\s*(.+)$/i],
+      ["location", /^(?:[-*•]\s*|\d+\.\s*)?(?:\*\*)?(?:địa\s+điểm(?:\s*\/\s*hình\s+thức)?)(?:\*\*)?\s*:\s*(.+)$/i],
+      ["chair", /^(?:[-*•]\s*|\d+\.\s*)?(?:\*\*)?(?:chủ\s+trì(?:\s+cuộc\s+họp)?|chủ\s+tọa(?:\s+điều\s+hành)?)(?:\*\*)?\s*:\s*(.+)$/i],
+      ["secretary", /^(?:[-*•]\s*|\d+\.\s*)?(?:\*\*)?(?:thư\s+ký(?:\s+ghi\s+biên\s+bản)?)(?:\*\*)?\s*:\s*(.+)$/i],
+      ["attendees", /^(?:[-*•]\s*|\d+\.\s*)?(?:\*\*)?(?:thành\s+phần(?:\s+tham\s+dự)?)(?:\*\*)?\s*:\s*(.+)$/i],
+    ];
+
+    for (const ln of sec1Raw) {
+      let matched = false;
+      for (const [key, pat] of fieldPats) {
+        const m = ln.match(pat);
+        if (m && m[1]) {
+          meta[key] = m[1].replace(/\*\*(.*?)\*\*/g, "$1").trim();
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) sec1Extra.push(ln);
+    }
+
+    return { meta, sec1Extra, sec2Lines, sec3Lines, hasRoman };
+  }, []);
+
+  const initialParsed = useMemo(() => parseMinutesSections(result.minutes || ""), [parseMinutesSections, result.minutes]);
+
+  // Template Data State (chỉ dùng dữ liệu trích từ bản ghi âm, tuyệt đối không bịa Phòng họp số 1 / Ban Giám đốc / giờ hệ thống)
+  const [docTitle, setDocTitle] = useState(() => resolveDisplayTitle(meetingTitle || "", result.minutes, result.raw_transcript));
   const [docDate, setDocDate] = useState(() => {
     const now = new Date();
     return `ngày ${now.getDate()} tháng ${now.getMonth() + 1} năm ${now.getFullYear()}`;
   });
-  const [docTime, setDocTime] = useState(() => {
-    const now = new Date();
-    const hh = String(now.getHours()).padStart(2, "0");
-    const mm = String(now.getMinutes()).padStart(2, "0");
-    const dd = String(now.getDate()).padStart(2, "0");
-    const mo = String(now.getMonth() + 1).padStart(2, "0");
-    const yyyy = now.getFullYear();
-    return `${hh}:${mm}, ngày ${dd}/${mo}/${yyyy}`;
-  });
-  const [docLocation, setDocLocation] = useState("Phòng họp số 1 / Trực tiếp kết hợp trực tuyến");
-  const [docChair, setDocChair] = useState("Đồng chí Chủ trì / Ban Giám đốc");
-  const [docSecretary, setDocSecretary] = useState("Bộ phận Thư ký ghi chép");
-  const [docAttendees, setDocAttendees] = useState("Đại diện các cơ quan, đơn vị và đại biểu tham dự");
+  const [docTime, setDocTime] = useState(initialParsed.meta.time);
+  const [docLocation, setDocLocation] = useState(initialParsed.meta.location);
+  const [docChair, setDocChair] = useState(initialParsed.meta.chair);
+  const [docSecretary, setDocSecretary] = useState(initialParsed.meta.secretary);
+  const [docAttendees, setDocAttendees] = useState(initialParsed.meta.attendees);
   const [minutesContent, setMinutesContent] = useState(result.minutes || "");
 
   // Tasks State
@@ -1684,8 +1788,17 @@ function ResultDashboard({
   useEffect(() => {
     if (result.minutes) {
       setMinutesContent(result.minutes);
+      const parsed = parseMinutesSections(result.minutes);
+      setDocTime(parsed.meta.time);
+      setDocLocation(parsed.meta.location);
+      setDocChair(parsed.meta.chair);
+      setDocSecretary(parsed.meta.secretary);
+      setDocAttendees(parsed.meta.attendees);
+      setDocTitle(resolveDisplayTitle(meetingTitle || "", result.minutes, result.raw_transcript));
     }
-  }, [result.minutes]);
+  }, [result.minutes, result.raw_transcript, meetingTitle, parseMinutesSections, resolveDisplayTitle]);
+
+  const parsedCurrentMinutes = useMemo(() => parseMinutesSections(minutesContent), [parseMinutesSections, minutesContent]);
 
   useEffect(() => {
     if (result.raw_transcript) {
@@ -1934,16 +2047,19 @@ function ResultDashboard({
       }
       if (updated.tasks && updated.tasks.length > 0) {
         setTasks(
-          updated.tasks.map((t, idx) => ({
-            title: t.title,
-            description: t.description ?? null,
-            assignee_name: null,
-            due_date: null,
-            id: t.id,
-            status: t.status,
-            isDone: t.status === "done",
-            realId: t.id ?? idx,
-          }))
+          updated.tasks.map((t, idx) => {
+            const parsed = parseTaskMetaFromDescription(t.description);
+            return {
+              title: t.title,
+              description: parsed.cleanDesc,
+              assignee_name: parsed.assigneeName,
+              due_date: parsed.dueDate,
+              id: t.id,
+              status: t.status,
+              isDone: t.status === "done",
+              realId: t.id ?? idx,
+            };
+          })
         );
       }
       if (mode === "custom") {
@@ -1996,23 +2112,29 @@ function ResultDashboard({
     const titleMainFontSizePt = `${Math.round(fontSize * 1.3)}pt`;
     const tableFontSizePt = `${Math.max(10, fontSize - 1)}pt`;
 
-    const minutesParagraphs = minutesContent
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0)
-      .map((line) => {
-        const cleaned = cleanMd(line);
-        if (line.startsWith("#") || line.match(/^[1-9IVX]+\.\s+/)) {
-          const heading = cleanMd(line.replace(/^#+\s*/, ""));
-          return `<p style="font-size: ${headingFontSizePt}; font-weight: bold; margin-top: 14px; margin-bottom: 4px; text-align: ${textAlign};">${heading}</p>`;
-        }
-        if (line.startsWith("-") || line.startsWith("*") || line.startsWith("•")) {
-          const bullet = cleanMd(line.replace(/^[-*•]\s*/, ""));
-          return `<p style="margin: 4px 0 4px 1.25cm; text-align: ${textAlign}; font-size: ${baseFontSizePt}; line-height: ${lineHeight};">• ${bullet}</p>`;
-        }
-        return `<p style="text-indent: 1.25cm; margin: 5px 0; text-align: ${textAlign}; font-size: ${baseFontSizePt}; line-height: ${lineHeight};">${cleaned}</p>`;
-      })
-      .join("\n");
+    const renderHtmlLines = (linesArr: string[]) =>
+      linesArr
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0)
+        .map((line) => {
+          const cleaned = cleanMd(line);
+          if (line.startsWith("#") || line.match(/^\d+(?:\.\d+)*\.\s+/)) {
+            const heading = cleanMd(line.replace(/^#+\s*/, ""));
+            return `<p style="font-size: ${headingFontSizePt}; font-weight: bold; margin-top: 12px; margin-bottom: 4px; text-align: ${textAlign};">${heading}</p>`;
+          }
+          if (line.startsWith("-") || line.startsWith("*") || line.startsWith("•")) {
+            const bullet = cleanMd(line.replace(/^[-*•]\s*/, ""));
+            return `<p style="margin: 4px 0 4px 1.25cm; text-align: ${textAlign}; font-size: ${baseFontSizePt}; line-height: ${lineHeight};">• ${bullet}</p>`;
+          }
+          return `<p style="text-indent: 1.25cm; margin: 5px 0; text-align: ${textAlign}; font-size: ${baseFontSizePt}; line-height: ${lineHeight};">${cleaned}</p>`;
+        })
+        .join("\n");
+
+    const parsedExport = parseMinutesSections(minutesContent);
+    const sec1ExtraHtml = renderHtmlLines(parsedExport.sec1Extra);
+    const minutesParagraphs = renderHtmlLines(parsedExport.sec2Lines);
+    const sec3ConclusionsHtml = renderHtmlLines(parsedExport.sec3Lines);
+    const resolvedDocTitle = resolveDisplayTitle(docTitle, minutesContent, transcriptContent);
 
     const taskRows = tasks.length > 0
       ? tasks.map((t, idx) => `
@@ -2022,8 +2144,8 @@ function ResultDashboard({
             <b>${t.title}</b>
             ${t.description ? `<br/><span style="font-size: 10pt; color: #444; font-style: italic;">${t.description}</span>` : ""}
           </td>
-          <td align="center" style="border: 1px solid #000; padding: 6px 8px; font-size: ${tableFontSizePt};">${t.assignee_name || "Các đơn vị liên quan"}</td>
-          <td align="center" style="border: 1px solid #000; padding: 6px 8px; font-size: ${tableFontSizePt};">${t.due_date || "Theo kế hoạch"}</td>
+          <td align="center" style="border: 1px solid #000; padding: 6px 8px; font-size: ${tableFontSizePt};">${t.assignee_name || NOT_MENTIONED_LABEL}</td>
+          <td align="center" style="border: 1px solid #000; padding: 6px 8px; font-size: ${tableFontSizePt};">${t.due_date || NOT_MENTIONED_LABEL}</td>
         </tr>
       `).join("\n")
       : `
@@ -2037,7 +2159,7 @@ function ResultDashboard({
     return `<html xmlns:o='urn:schemas-microsoft-com:office:office' xmlns:w='urn:schemas-microsoft-com:office:word' xmlns='http://www.w3.org/TR/REC-html40'>
 <head>
   <meta charset='utf-8'>
-  <title>Biên bản cuộc họp - ${docTitle}</title>
+  <title>Biên bản cuộc họp - ${resolvedDocTitle}</title>
   <!--[if gte mso 9]>
   <xml>
     <w:WordDocument>
@@ -2069,6 +2191,7 @@ function ResultDashboard({
       border-collapse: collapse;
       border: none;
       margin-bottom: 12px;
+      table-layout: fixed;
     }
     table.header-table td {
       border: none;
@@ -2077,18 +2200,19 @@ function ResultDashboard({
       padding: 0 4px;
     }
     .org-name {
-      font-size: ${tableFontSizePt};
+      font-size: 12pt;
       font-weight: bold;
       text-transform: uppercase;
     }
     .doc-no {
-      font-size: ${tableFontSizePt};
+      font-size: 12pt;
       margin-top: 4px;
     }
     .nation-name {
-      font-size: ${baseFontSizePt};
+      font-size: 12pt;
       font-weight: bold;
       text-transform: uppercase;
+      white-space: nowrap;
     }
     .motto {
       font-size: ${baseFontSizePt};
@@ -2172,11 +2296,11 @@ function ResultDashboard({
 
   <table class="header-table">
     <tr>
-      <td style="width: 45%;">
-        <div class="org-name">VIETMEETING AI WORKSPACE</div>
+      <td style="width: 40%;">
+        <div class="org-name">CƠ QUAN / ĐƠN VỊ BAN HÀNH</div>
         <div class="doc-no">Số: ${String(meetingId).padStart(4, "0")}/${docMode === "notice" ? "TB-CH" : "BB-CH"}</div>
       </td>
-      <td style="width: 55%;">
+      <td style="width: 60%;">
         <div class="nation-name">CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM</div>
         <div class="motto">Độc lập - Tự do - Hạnh phúc</div>
         <div class="motto-line">-------------------</div>
@@ -2184,23 +2308,25 @@ function ResultDashboard({
     </tr>
   </table>
 
-  <div class="date-line">Hà Nội, ${docDate}</div>
+  <div class="date-line">..., ${docDate}</div>
 
   <div class="title-main">${docMode === "notice" ? "THÔNG BÁO" : "BIÊN BẢN CUỘC HỌP"}</div>
-  <div class="title-sub">${docMode === "notice" ? `Kết luận của ${docChair} tại cuộc họp "${docTitle}"` : docTitle}</div>
+  <div class="title-sub">${docMode === "notice" ? `Kết luận của ${docChair} tại cuộc họp "${resolvedDocTitle}"` : resolvedDocTitle}</div>
 
   <div class="section-head">I. THÔNG TIN CHUNG</div>
-  <p style="text-indent: 1.25cm; margin: 4px 0;"><b>1. Thời gian:</b> ${docTime}.</p>
-  <p style="text-indent: 1.25cm; margin: 4px 0;"><b>2. Địa điểm / Hình thức:</b> ${docLocation}.</p>
-  <p style="text-indent: 1.25cm; margin: 4px 0;"><b>3. Chủ trì cuộc họp:</b> ${docChair}.</p>
-  ${docMode === "minutes" ? `<p style="text-indent: 1.25cm; margin: 4px 0;"><b>4. Thư ký ghi biên bản:</b> ${docSecretary}.</p>` : ""}
-  <p style="text-indent: 1.25cm; margin: 4px 0;"><b>${docMode === "minutes" ? "5" : "4"}. Thành phần tham dự:</b> ${docAttendees}.</p>
-  ${docMode === "notice" ? `<p style="text-indent: 1.25cm; margin: 8px 0;">Sau khi nghe báo cáo và các ý kiến phát biểu tại cuộc họp, đồng chí <b>${docChair}</b> đã kết luận và chỉ đạo các nội dung trọng tâm như sau:</p>` : ""}
+  <p style="text-indent: 1.25cm; margin: 4px 0;"><b>1. Thời gian:</b> ${docTime}</p>
+  <p style="text-indent: 1.25cm; margin: 4px 0;"><b>2. Địa điểm / Hình thức:</b> ${docLocation}</p>
+  <p style="text-indent: 1.25cm; margin: 4px 0;"><b>3. Chủ trì cuộc họp:</b> ${docChair}</p>
+  ${docMode === "minutes" ? `<p style="text-indent: 1.25cm; margin: 4px 0;"><b>4. Thư ký ghi biên bản:</b> ${docSecretary}</p>` : ""}
+  <p style="text-indent: 1.25cm; margin: 4px 0;"><b>${docMode === "minutes" ? "5" : "4"}. Thành phần tham dự:</b> ${docAttendees}</p>
+  ${sec1ExtraHtml}
+  ${docMode === "notice" ? `<p style="text-indent: 1.25cm; margin: 8px 0;">Sau khi nghe báo cáo và các ý kiến phát biểu tại cuộc họp, <b>${docChair}</b> đã kết luận và chỉ đạo các nội dung trọng tâm như sau:</p>` : ""}
 
   <div class="section-head">${docMode === "notice" ? "II. NỘI DUNG KẾT LUẬN VÀ CHỈ ĐẠO" : "II. NỘI DUNG DIỄN BIẾN CUỘC HỌP"}</div>
   ${minutesParagraphs}
 
-  <div class="section-head">${docMode === "notice" ? "III. PHÂN CÔNG TỔ CHỨC THỰC HIỆN" : "III. BẢNG PHÂN CÔNG NHIỆM VỤ / KẾT LUẬN CHỈ ĐẠO"}</div>
+  <div class="section-head">${docMode === "notice" ? "III. PHÂN CÔNG TỔ CHỨC THỰC HIỆN" : "III. KẾT LUẬN VÀ PHÂN CÔNG NHIỆM VỤ"}</div>
+  ${sec3ConclusionsHtml}
   <table class="data-table">
     <thead>
       <tr>
@@ -2228,21 +2354,17 @@ function ResultDashboard({
         <div class="sig-role">NGƯỜI CHỦ TRÌ</div>
         <div class="sig-note">(Ký và ghi rõ họ tên)</div>
         <div class="sig-space"></div>
-        <div><i>(Đã duyệt & ký)</i></div>
-        <div style="font-weight: bold; margin-top: 4px;">${docChair}</div>
       </td>
       ` : `
       <td>
         <div class="sig-role">THƯ KÝ GHI BIÊN BẢN</div>
         <div class="sig-note">(Ký và ghi rõ họ tên)</div>
         <div class="sig-space"></div>
-        <div><i>(Đã ký xác nhận)</i></div>
       </td>
       <td>
         <div class="sig-role">CHỦ TRÌ CUỘC HỌP</div>
         <div class="sig-note">(Ký và ghi rõ họ tên)</div>
         <div class="sig-space"></div>
-        <div><i>(Đã duyệt & ký)</i></div>
       </td>
       `}
     </tr>
@@ -3073,7 +3195,7 @@ function ResultDashboard({
                 </View>
               ) : (
                 <View style={resStyles.minutesRenderBox}>
-                  {minutesContent.split("\n").map((line, idx) => {
+                  {parsedCurrentMinutes.sec2Lines.map((line, idx) => {
                     const lineTrim = line.trim();
                     if (!lineTrim) return null;
 
@@ -3085,7 +3207,7 @@ function ResultDashboard({
                       .replace(/_(.*?)_/g, "$1")
                       .trim();
 
-                    if (lineTrim.startsWith("#") || lineTrim.match(/^[1-9IVX]+\.\s+/)) {
+                    if (lineTrim.startsWith("#") || lineTrim.match(/^\d+(?:\.\d+)*\.\s+/)) {
                       return (
                         <Text
                           key={idx}
@@ -3149,11 +3271,28 @@ function ResultDashboard({
               )}
             </View>
 
-            {/* MỤC III: BẢNG PHÂN CÔNG NHIỆM VỤ / KẾT LUẬN CHỈ ĐẠO */}
+            {/* MỤC III: KẾT LUẬN VÀ PHÂN CÔNG NHIỆM VỤ */}
             <View style={resStyles.docSection}>
               <Text style={[resStyles.docSectionHead, { color: themeColors.text, borderBottomColor: themeColors.headBorder, fontFamily }]}>
-                {docMode === "notice" ? "III. PHÂN CÔNG TỔ CHỨC THỰC HIỆN" : "III. BẢNG PHÂN CÔNG NHIỆM VỤ / KẾT LUẬN CHỈ ĐẠO"}
+                {docMode === "notice" ? "III. PHÂN CÔNG TỔ CHỨC THỰC HIỆN" : "III. KẾT LUẬN VÀ PHÂN CÔNG NHIỆM VỤ"}
               </Text>
+
+              {parsedCurrentMinutes.sec3Lines.length > 0 && (
+                <View style={{ marginBottom: 10 }}>
+                  {parsedCurrentMinutes.sec3Lines.map((ln, idx) => {
+                    const cleanText = ln.replace(/^[-*•#+\s]+/, "").replace(/\*\*(.*?)\*\*/g, "$1").trim();
+                    if (!cleanText) return null;
+                    return (
+                      <View key={`sec3-${idx}`} style={resStyles.paperBulletRow}>
+                        <Text style={[resStyles.paperBulletDot, { color: themeColors.text, fontFamily }]}>•</Text>
+                        <Text style={[resStyles.paperBulletText, { color: themeColors.text, fontFamily, fontSize, lineHeight: Math.round(fontSize * lineHeight * 1.3), textAlign }]}>
+                          {cleanText}
+                        </Text>
+                      </View>
+                    );
+                  })}
+                </View>
+              )}
 
               <View style={[resStyles.tableWrapper, { borderColor: themeColors.tableBorder }]}>
                 <View style={[resStyles.tableHeaderRow, { backgroundColor: themeColors.tableHeaderBg, borderBottomColor: themeColors.tableBorder }]}>

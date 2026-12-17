@@ -30,8 +30,8 @@ def collect_precache_urls(dist_dir: Path) -> list[str]:
 def build_sw_js(precache_urls: list[str]) -> str:
     urls_json = json.dumps(precache_urls, indent=2)
     return f"""// VietMeeting AI - Offline-First PWA Service Worker
-const CACHE_NAME = "vietmeeting-static-v3";
-const API_CACHE_NAME = "vietmeeting-api-v3";
+const CACHE_NAME = "vietmeeting-pwa-v5-20261217";
+const API_CACHE_NAME = "vietmeeting-api-v5-20261217";
 const PRECACHE_ASSETS = {urls_json};
 
 self.addEventListener("install", (event) => {{

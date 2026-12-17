@@ -66,7 +66,8 @@ router = APIRouter(
 # ---------------------------------------------------------------------------
 # Cấu hình upload
 # ---------------------------------------------------------------------------
-UPLOAD_DIR = Path("uploads/audio")
+BASE_DIR = Path(__file__).resolve().parent.parent.parent
+UPLOAD_DIR = BASE_DIR / "uploads" / "audio"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 # Định dạng audio được chấp nhận

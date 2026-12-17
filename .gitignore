@@ -1,32 +1,15 @@
 # ==============================================================================
-# .gitignore - VietMeeting AI Project (Python FastAPI + Expo React Native)
+# .gitignore - VietMeeting AI (Portable Windows Deployment Build)
 # ==============================================================================
 
-# 1. Environment & API Secrets (QUAN TRỌNG: KHÔNG BAO GIỜ COMMIT API KEY)
+# 1. Environment & API Secrets (TUYỆT ĐỐI KHÔNG PUSH LÊN GITHUB)
 .env
 .env.local
 .env.*.local
 *.pem
 *.key
 
-# 2. Database & User Uploads (Dữ liệu cá nhân & file ghi âm nặng)
-vietmeeting.db
-*.sqlite
-*.sqlite3
-*.db
-*.db-journal
-uploads/
-*.wav
-*.mp3
-*.m4a
-*.webm
-*.ogg
-*.flac
-*.doc
-*.docx
-*.pdf
-
-# 3. Python Virtual Environment & Cache
+# 2. Python Virtual Environment & Build Caches
 venv/
 .venv/
 env/
@@ -41,21 +24,63 @@ htmlcov/
 /dist/
 build/
 
-# 4. Node.js & Expo Mobile Web
+# 3. Node.js & Expo Dev Caches (GIỮ LẠI mobile/dist/ ĐỂ MÁY MỚI KHÔNG CẦN NODE.JS)
 node_modules/
 mobile/node_modules/
 .expo/
 mobile/.expo/
-# Cho phep commit mobile/dist de Cloud Server chay ngay Web UI ma khong can Node.js
+.expo-shared/
 !mobile/dist/
 !mobile/dist/**
-.expo-shared/
+
+# 4. Logs, Temp & Test Output Files
 *.log
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+*.db-journal
+*.db-wal
+*.db-shm
+Bien_Ban_KiemThu_*.doc
+Bien_Ban_Cuoc_Hop_*.doc
+~$*.doc
+~$*.docx
+~$*.pptx
+*.tmp
 
-# 5. OS & Editor Files & Tunnel Binaries
+# 5. Media & Uploads (Chỉ giữ duy nhất tệp audio của Meeting ID=1 < 95MB và DEMO_FILES/)
+*.wav
+*.mp3
+*.m4a
+*.webm
+*.ogg
+*.flac
+uploads/*
+!uploads/audio/
+uploads/audio/*
+!uploads/audio/meeting_1_84adb61e1a854012928492e6e34c476b.mp3
+
+# Giữ nguyên vẹn dữ liệu triển khai & bộ tệp mẫu Demo
+!vietmeeting.db
+!DEMO_FILES/
+!DEMO_FILES/**
+!.env.example
+!1_CAI_DAT_LAN_DAU.bat
+!2_CHAY_DEMO_1CLICK.bat
+!HUONG_DAN_MAY_MOI.md
+
+# 6. Tài liệu báo cáo nội bộ / file gốc nặng không cần cho runtime máy demo
+BaoCao_PTUD_VietMeetingAI/
+BaoCao_Tuan_GVHD_VietMeetingAI/
+Mẫu báo cáo PTUD/
+Mẫu báo cáo tuần/
+*.pptx
+*.pdf
+*.doc
+*.docx
+!DEMO_FILES/*.docx
+
+# 7. OS, Editor & Tunnel Binaries
 cloudflared.exe
 public_url.txt
 .DS_Store

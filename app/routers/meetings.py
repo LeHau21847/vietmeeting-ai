@@ -32,9 +32,19 @@ from app.schemas.schemas import (
     MeetingUpdate,
 )
 from app.services.ai_service import (
+    NOT_MENTIONED_TEXT,
     PROGRESS_STORE,
+    _clean_sentence_for_extractive,
+    _deduplicate_minutes_lines,
+    _extract_assignee_and_deadline,
+    _is_forbidden_task_text,
+    _strip_ungrounded_and_meta_lines,
+    _trim_task_title_cleanly,
     ask_meeting_assistant,
+    clean_vietnamese_transcript,
     extract_text_from_docx,
+    infer_meeting_title_if_temporary,
+    parse_decree30_minutes_structure,
     rewrite_meeting_minutes_and_tasks,
 )
 
@@ -551,49 +561,105 @@ async def export_meeting_doc(
             detail={"error": "meeting_not_found", "message": f"Không tìm thấy cuộc họp ID={meeting_id}."},
         )
 
-    # Chuẩn bị dữ liệu hiển thị
+    # Chuẩn bị dữ liệu hiển thị (chỉ lấy từ nội dung thật, không bịa Phòng họp số 1 / Ban Giám đốc / giờ hệ thống)
     created_dt = meeting.created_at
     date_str = created_dt.strftime("ngày %d tháng %m năm %Y") if created_dt else "ngày ... tháng ... năm 20..."
-    time_str = created_dt.strftime("%H:%M, ngày %d/%m/%Y") if created_dt else "..."
 
-    # Làm sạch nội dung biên bản (bỏ markdown thô)
-    raw_minutes = meeting.final_minutes or "Chưa có nội dung biên bản."
-    minutes_paragraphs = []
-    for line in raw_minutes.split("\n"):
-        line_s = line.strip()
-        if not line_s:
-            continue
-        # Bỏ ##, ###
-        if line_s.startswith("#"):
-            clean_heading = line_s.lstrip("#").strip()
-            minutes_paragraphs.append(f"<p class='sec-subhead'><b>{clean_heading}</b></p>")
-        elif line_s.startswith("-") or line_s.startswith("*"):
-            bullet_text = line_s.lstrip("-* ").strip()
-            minutes_paragraphs.append(f"<p class='bullet-item'>• {bullet_text}</p>")
-        else:
-            minutes_paragraphs.append(f"<p class='normal-para'>{line_s}</p>")
+    raw_minutes = _deduplicate_minutes_lines(
+        _strip_ungrounded_and_meta_lines(meeting.final_minutes or "", meeting.raw_transcript or "")
+    )
+    parsed_doc = parse_decree30_minutes_structure(raw_minutes)
+    meta = parsed_doc["meta"]
+    display_title = infer_meeting_title_if_temporary(meeting.title, raw_minutes, meeting.raw_transcript)
 
-    minutes_html = "\n".join(minutes_paragraphs)
+    def _render_lines_html(lines_list: list[str]) -> str:
+        out_html: list[str] = []
+        for line_s in lines_list:
+            clean_line = re.sub(r"\*\*(.*?)\*\*", r"<b>\1</b>", line_s).strip()
+            if not clean_line:
+                continue
+            if line_s.startswith("#"):
+                clean_heading = re.sub(r"\*\*(.*?)\*\*", r"\1", line_s.lstrip("#").strip())
+                out_html.append(f"<p class='sec-subhead'><b>{clean_heading}</b></p>")
+            elif re.match(r"^\d+(?:\.\d+)*\.\s+", line_s):
+                out_html.append(f"<p class='sec-subhead'><b>{clean_line}</b></p>")
+            elif line_s.startswith("-") or line_s.startswith("*") or line_s.startswith("•"):
+                bullet_text = clean_line.lstrip("-*• ").strip()
+                out_html.append(f"<p class='bullet-item'>• {bullet_text}</p>")
+            else:
+                out_html.append(f"<p class='normal-para'>{clean_line}</p>")
+        return "\n".join(out_html)
 
-    # Bảng nhiệm vụ
+    sec1_extra_html = _render_lines_html(parsed_doc["section_1_extra_lines"])
+    minutes_html = _render_lines_html(parsed_doc["section_2_lines"]) or f"<p class='normal-para'>{NOT_MENTIONED_TEXT}</p>"
+    sec3_conclusions_html = _render_lines_html(parsed_doc["section_3_lines"])
+
+    # Bảng nhiệm vụ (giải nén chuẩn [Phụ trách: ... | Thời hạn: ...] từ description và lọc câu lễ tân / [MM:SS])
     tasks = meeting.tasks or []
     task_rows = []
     if tasks:
-        for idx, t in enumerate(tasks, start=1):
-            title = t.title or "Nhiệm vụ"
-            desc = f"<br/><span class='task-desc'>{t.description}</span>" if t.description else ""
-            assignee = getattr(t, "assignee_name", None) or (t.assignee.full_name if t.assignee else "Các đơn vị liên quan")
-            deadline = t.due_date.strftime("%d/%m/%Y") if getattr(t, "due_date", None) and hasattr(t.due_date, "strftime") else (str(t.due_date) if t.due_date else "Trong kế hoạch sắp tới")
+        row_idx = 0
+        for t in tasks:
+            raw_title = _trim_task_title_cleanly(
+                clean_vietnamese_transcript(_clean_sentence_for_extractive(t.title or "Nhiệm vụ")),
+                max_len=128,
+            )
+            raw_desc = (t.description or "").strip()
 
+            parsed_assignee = None
+            parsed_deadline = None
+            body_desc = raw_desc
+
+            meta_prefix = re.match(r"^\[([^\]]+)\]\s*(.*)$", raw_desc, re.DOTALL)
+            if meta_prefix:
+                meta_blob = meta_prefix.group(1)
+                body_desc = meta_prefix.group(2).strip()
+                m_asg = re.search(r"Phụ\s+trách\s*:\s*([^|]+)", meta_blob, re.IGNORECASE)
+                if m_asg:
+                    parsed_assignee = m_asg.group(1).strip()
+                m_due = re.search(r"Thời\s+hạn\s*:\s*([^|]+)", meta_blob, re.IGNORECASE)
+                if m_due:
+                    parsed_deadline = m_due.group(1).strip()
+
+            body_desc = clean_vietnamese_transcript(_clean_sentence_for_extractive(body_desc)) if body_desc else ""
+            if _is_forbidden_task_text(raw_title) or _is_forbidden_task_text(body_desc):
+                continue
+
+            auto_assignee, auto_deadline = _extract_assignee_and_deadline(f"{raw_title} {body_desc}")
+
+            assignee = (
+                getattr(t, "assignee_name", None)
+                or (t.assignee.full_name if t.assignee else None)
+                or parsed_assignee
+            )
+            if not assignee or assignee.strip().lower() in ("", "chưa rõ", "đơn vị được giao", "các đơn vị liên quan", NOT_MENTIONED_TEXT.lower()):
+                assignee = auto_assignee
+
+            if getattr(t, "due_date", None) and hasattr(t.due_date, "strftime"):
+                deadline = t.due_date.strftime("%d/%m/%Y")
+            elif getattr(t, "due_date", None):
+                deadline = str(t.due_date)
+            elif parsed_deadline and parsed_deadline.strip().lower() not in ("", "chưa rõ", "kế hoạch sắp tới", "trong kế hoạch sắp tới", NOT_MENTIONED_TEXT.lower()):
+                deadline = parsed_deadline
+            else:
+                deadline = auto_deadline
+
+            desc_html = (
+                f"<br/><span class='task-desc'>{body_desc}</span>"
+                if (body_desc and body_desc.lower() != raw_title.lower())
+                else ""
+            )
+
+            row_idx += 1
             task_rows.append(
                 f"<tr>"
-                f"<td align='center'>{idx}</td>"
-                f"<td><b>{title}</b>{desc}</td>"
+                f"<td align='center'>{row_idx}</td>"
+                f"<td><b>{raw_title}</b>{desc_html}</td>"
                 f"<td align='center'>{assignee}</td>"
                 f"<td align='center'>{deadline}</td>"
                 f"</tr>"
             )
-    else:
+    if not task_rows:
         task_rows.append(
             "<tr><td colspan='4' align='center' style='padding: 12px; font-style: italic; color: #555;'>"
             "Không có nhiệm vụ hành động cụ thể nào phát sinh trong cuộc họp.</td></tr>"
@@ -608,7 +674,7 @@ async def export_meeting_doc(
     html_content = f"""<html xmlns:o='urn:schemas-microsoft-com:office:office' xmlns:w='urn:schemas-microsoft-com:office:word' xmlns='http://www.w3.org/TR/REC-html40'>
 <head>
   <meta charset='utf-8'>
-  <title>Biên bản cuộc họp - {meeting.title}</title>
+  <title>Biên bản cuộc họp - {display_title}</title>
   <!--[if gte mso 9]>
   <xml>
     <w:WordDocument>
@@ -635,6 +701,7 @@ async def export_meeting_doc(
       border-collapse: collapse;
       border: none;
       margin-bottom: 12px;
+      table-layout: fixed;
     }}
     table.header-table td {{
       border: none;
@@ -652,9 +719,10 @@ async def export_meeting_doc(
       margin-top: 4px;
     }}
     .nation-name {{
-      font-size: 12.5pt;
+      font-size: 12pt;
       font-weight: bold;
       text-transform: uppercase;
+      white-space: nowrap;
     }}
     .motto {{
       font-size: 13pt;
@@ -762,14 +830,14 @@ async def export_meeting_doc(
 </head>
 <body>
 
-  <!-- Phần Quốc hiệu & Tiêu ngữ chuẩn thể thức Nghị định 30 -->
+  <!-- Phần Quốc hiệu & Tiêu ngữ chuẩn thể thức Nghị định 30 (40% / 60% chống rớt chữ NAM) -->
   <table class="header-table">
     <tr>
-      <td style="width: 45%;">
-        <div class="org-name">VIETMEETING AI WORKSPACE</div>
+      <td style="width: 40%;">
+        <div class="org-name">CƠ QUAN / ĐƠN VỊ BAN HÀNH</div>
         <div class="doc-no">Số: {meeting.id:04d}/BB-CH</div>
       </td>
-      <td style="width: 55%;">
+      <td style="width: 60%;">
         <div class="nation-name">CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM</div>
         <div class="motto">Độc lập - Tự do - Hạnh phúc</div>
         <div class="motto-line">-------------------</div>
@@ -777,25 +845,27 @@ async def export_meeting_doc(
     </tr>
   </table>
 
-  <div class="date-line">Hà Nội, {date_str}</div>
+  <div class="date-line">..., {date_str}</div>
 
   <div class="title-main">BIÊN BẢN CUỘC HỌP</div>
-  <div class="title-sub">{meeting.title}</div>
+  <div class="title-sub">{display_title}</div>
 
-  <!-- Mục I. THÔNG TIN CHUNG -->
+  <!-- Mục I. THÔNG TIN CHUNG (Chỉ điền dữ liệu trích từ bản ghi âm, không tự bịa) -->
   <div class="section-head">I. THÔNG TIN CHUNG</div>
-  <p class="normal-para"><b>1. Thời gian:</b> Bắt đầu lúc {time_str}.</p>
-  <p class="normal-para"><b>2. Địa điểm / Hình thức:</b> Họp trực tiếp kết hợp trực tuyến qua VietMeeting AI Studio.</p>
-  <p class="normal-para"><b>3. Chủ trì cuộc họp:</b> Lãnh đạo cơ quan / Ban Giám đốc chủ trì.</p>
-  <p class="normal-para"><b>4. Thư ký ghi biên bản:</b> Bộ phận Thư ký tổng hợp AI.</p>
-  <p class="normal-para"><b>5. Thành phần tham dự:</b> Toàn thể đại biểu, lãnh đạo các phòng ban và thành viên liên quan.</p>
+  <p class="normal-para"><b>1. Thời gian:</b> {meta['time']}</p>
+  <p class="normal-para"><b>2. Địa điểm / Hình thức:</b> {meta['location']}</p>
+  <p class="normal-para"><b>3. Chủ trì cuộc họp:</b> {meta['chair']}</p>
+  <p class="normal-para"><b>4. Thư ký ghi biên bản:</b> {meta['secretary']}</p>
+  <p class="normal-para"><b>5. Thành phần tham dự:</b> {meta['attendees']}</p>
+  {sec1_extra_html}
 
-  <!-- Mục II. NỘI DUNG DIỄN BIẾN CUỘC HỌP -->
+  <!-- Mục II. NỘI DUNG DIỄN BIẾN CUỘC HỌP (1 hệ thống đề mục duy nhất, không lồng La Mã kép) -->
   <div class="section-head">II. NỘI DUNG DIỄN BIẾN CUỘC HỌP</div>
   {minutes_html}
 
-  <!-- Mục III. BẢNG PHÂN CÔNG NHIỆM VỤ / KẾT LUẬN CHỈ ĐẠO -->
-  <div class="section-head">III. BẢNG PHÂN CÔNG NHIỆM VỤ / CHỈ ĐẠO</div>
+  <!-- Mục III. KẾT LUẬN VÀ PHÂN CÔNG NHIỆM VỤ -->
+  <div class="section-head">III. KẾT LUẬN VÀ PHÂN CÔNG NHIỆM VỤ</div>
+  {sec3_conclusions_html}
   <table class="data-table">
     <thead>
       <tr>
@@ -817,13 +887,11 @@ async def export_meeting_doc(
         <div class="sig-role">THƯ KÝ GHI BIÊN BẢN</div>
         <div class="sig-note">(Ký và ghi rõ họ tên)</div>
         <div class="sig-space"></div>
-        <div><i>(Đã ký điện tử)</i></div>
       </td>
       <td>
         <div class="sig-role">CHỦ TRÌ CUỘC HỌP</div>
         <div class="sig-note">(Ký và ghi rõ họ tên)</div>
         <div class="sig-space"></div>
-        <div><i>(Đã duyệt & ký)</i></div>
       </td>
     </tr>
   </table>
@@ -833,7 +901,7 @@ async def export_meeting_doc(
 
     import urllib.parse
     ascii_filename = f"Bien_Ban_Cuoc_Hop_{meeting_id}.doc"
-    encoded_filename = urllib.parse.quote(f"Bien_Ban_Cuoc_Hop_{meeting.title}.doc")
+    encoded_filename = urllib.parse.quote(f"Bien_Ban_Cuoc_Hop_{display_title[:60]}.doc")
 
     return Response(
         content=html_content.encode("utf-8"),

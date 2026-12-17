@@ -1,11 +1,11 @@
 // VietMeeting AI - Offline-First PWA Service Worker
-const CACHE_NAME = "vietmeeting-static-v3";
-const API_CACHE_NAME = "vietmeeting-api-v3";
+const CACHE_NAME = "vietmeeting-pwa-v5-20261217";
+const API_CACHE_NAME = "vietmeeting-api-v5-20261217";
 const PRECACHE_ASSETS = [
   "/",
   "/index.html",
-  "/_expo/static/css/web-114d64cc39097155544ee87abf74494c.css",
-  "/_expo/static/js/web/AppEntry-41122bb2df8abdfca852daf760dbc1c5.js",
+  "/_expo/static/css/web-b20dce72b552fc9fa3a5ff9d7fe94913.css",
+  "/_expo/static/js/web/AppEntry-8e2cc3df55fd8cf84157d2d077ba2574.js",
   "/assets/node_modules/@expo/vector-icons/build/vendor/react-native-vector-icons/Fonts/AntDesign.3a2ba31570920eeb9b1d217cabe58315.ttf",
   "/assets/node_modules/@expo/vector-icons/build/vendor/react-native-vector-icons/Fonts/Entypo.31b5ffea3daddc69dd01a1f3d6cf63c5.ttf",
   "/assets/node_modules/@expo/vector-icons/build/vendor/react-native-vector-icons/Fonts/EvilIcons.140c53a7643ea949007aa9a282153849.ttf",

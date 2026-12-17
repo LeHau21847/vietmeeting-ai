@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import difflib
 import gc
 import io
 import json
@@ -36,6 +37,8 @@ import re
 import socket
 import sys
 import time
+import traceback
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -106,21 +109,40 @@ CHUNK_THRESHOLD_CHARS = 3000
 CHUNK_MAX_SIZE_CHARS = 2800         # Mỗi chunk ~2.500 - 3.000 ký tự
 CHUNK_OVERLAP_CHARS = 200          # Đoạn gối đầu giữa các chunk
 
+# Ngưỡng tối thiểu ký tự nội dung thực (sau khi bỏ mốc [MM:SS]) để coi là transcript hợp lệ
+MIN_VALID_TRANSCRIPT_CHARS = 50
+
+# Câu chuẩn bắt buộc khi dữ liệu không có trong bản ghi âm (cấm tự bịa)
+NOT_MENTIONED_TEXT = "(Chưa đề cập trong bản ghi âm)"
+
+# Bộ luật chống ảo giác nghiêm ngặt (Strict Grounding) áp dụng cho mọi System Prompt
+_STRICT_GROUNDING_RULES = (
+    "NGUYÊN TẮC CHỐNG ẢO GIÁC BẮT BUỘC (STRICT GROUNDING):\n"
+    "1. CHỈ sử dụng dữ kiện có thật trong bản gỡ băng (raw_transcript) và ghi chú thư ký (nếu có). "
+    "TUYỆT ĐỐI KHÔNG tự bịa đặt bối cảnh, tên người, chức danh, đơn vị hay số liệu không có trong bản ghi âm.\n"
+    "2. CẤM TUYỆT ĐỐI nhắc tới các từ khóa kỹ thuật phần mềm như 'VietMeeting AI', 'Whisper', 'faster-whisper', "
+    "'Silero VAD', 'Ollama', 'Map-Reduce', 'Gemini' trừ khi chính bản ghi âm có phát biểu nguyên văn các từ đó.\n"
+    "3. BẮT BUỘC giữ nguyên chính xác 100% tên riêng, chức danh, tên văn bản/dự án luật/tờ trình/nghị định "
+    "và mọi số liệu cụ thể (tỷ lệ %, điều khoản, số hiệu, ngày tháng, kinh phí) xuất hiện trong lời thoại; không gộp chung chung.\n"
+    "4. Đối với các trường Thông tin chung (Thời gian họp, Địa điểm, Chủ trì, Thư ký, Thành phần tham dự): "
+    "CHỈ điền thông tin trích được từ bản gỡ băng hoặc ghi chú thư ký. Nếu không có trong dữ liệu đầu vào, "
+    f"BẮT BUỘC ghi đúng nguyên văn chuỗi '{NOT_MENTIONED_TEXT}'. "
+    "CẤM tự bịa 'Phòng họp số 1', 'Ban Giám đốc', 'Thư ký cấp cao' hay tự lấy giờ hệ thống làm giờ họp."
+)
+
 # ---------------------------------------------------------------------------
 # Hằng số & Cấu hình Google Gemini API
 # ---------------------------------------------------------------------------
-# Danh sách model Google Gemini thực tế theo thứ tự ưu tiên cao nhất
+# Danh sách model Google Gemini ưu tiên model phản hồi nhanh, ổn định nhất trên API v1beta hiện hành
 GEMINI_PRIORITY_MODELS = [
-    "gemini-3-flash-preview",
-    "gemini-3.5-flash",
+    "gemini-3.1-flash-lite",
     "gemini-flash-lite-latest",
-    "gemini-flash-latest",
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
     "gemini-2.5-flash",
+    "gemini-flash-latest",
     "gemini-2.5-pro",
     "gemini-2.0-flash",
-    "gemini-1.5-flash",
-    "gemini-1.5-pro",
-    "gemini-pro-latest",
 ]
 
 GEMINI_AUDIO_MODELS = GEMINI_PRIORITY_MODELS
@@ -129,8 +151,9 @@ GEMINI_MODELS = GEMINI_PRIORITY_MODELS
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com"
 
-# Đường dẫn file .env
-ENV_FILE_PATH = Path(".env")
+# Đường dẫn file .env (tương đối theo thư mục gốc dự án, chạy được trên mọi máy/ổ đĩa)
+BASE_DIR = Path(__file__).resolve().parent.parent.parent
+ENV_FILE_PATH = BASE_DIR / ".env"
 
 
 def _read_env_value(key: str, default: str = "") -> str:
@@ -396,7 +419,7 @@ def get_ai_config() -> dict[str, Any]:
         "active_model": (
             _discovered_gemini_models[0]
             if (_discovered_gemini_models and active_engine == "gemini")
-            else ("gemini-2.5-flash" if active_engine == "gemini" else "whisper-small + qwen2.5:1.5b")
+            else (GEMINI_PRIORITY_MODELS[0] if active_engine == "gemini" else "whisper-small + qwen2.5:1.5b")
         ),
         "supported_models": GEMINI_MODELS,
     }
@@ -531,6 +554,77 @@ def cleanup_progress(meeting_id: int) -> None:
 # TẦNG HẬU XỬ LÝ SỬA LỖI NGỮ ÂM TIẾNG VIỆT (Vietnamese ASR Post-Correction)
 # ===========================================================================
 _VIETNAMESE_HOMOPHONE_RULES: list[tuple[re.Pattern, str]] = [
+    # Quốc hiệu, Khóa họp & Cơ quan Trung ương (ưu tiên cụm dài trước)
+    (re.compile(r"\b(?:cộng\s+hòa\s+sầu\s+chủ\s+như|cộng\s+hòa\s+xã\s+hội\s+chủ\s+nước|sau\s+chủy\s+nghia|xã\s+hội\s+chủ\s+nước)\b", re.IGNORECASE), "Cộng hòa xã hội chủ nghĩa"),
+    (re.compile(r"\bsâu\s+chử\s+nghĩa\b", re.IGNORECASE), "xã hội chủ nghĩa"),
+    (re.compile(r"\b(?:quá|phá)\s*14\b", re.IGNORECASE), "Khóa XIV"),
+    (re.compile(r"\b(?:quá|phá)\s*16\b", re.IGNORECASE), "Khóa XVI"),
+    (re.compile(r"\bkhông\s+cường\s+lệ\b", re.IGNORECASE), "không thường lệ"),
+    (re.compile(r"\bkỳ\s+hợp\b", re.IGNORECASE), "kỳ họp"),
+    (re.compile(r"\b(?:cố\s+hội|quân\s+hội)\b", re.IGNORECASE), "Quốc hội"),
+    (re.compile(r"\bngười\s+bán\s+nhân\s+dân\b", re.IGNORECASE), "Ủy ban nhân dân"),
+    (re.compile(r"\bủy\s+ban\s+thường\s+mũ\b", re.IGNORECASE), "Ủy ban Thường vụ"),
+    (re.compile(r"\bthường\s+trưởng\b", re.IGNORECASE), "Thường trực"),
+    (re.compile(r"\bban\s+(?:chép|trọc)\s+hành\b", re.IGNORECASE), "Ban Chấp hành"),
+    (re.compile(r"\btổng\s+vỹ\s+thư\b", re.IGNORECASE), "Tổng Bí thư"),
+    (re.compile(r"\b(?:quỳ|uỷ)\s+viên\b", re.IGNORECASE), "Ủy viên"),
+    (re.compile(r"\bbộ\s+(?:dĩnh\s+trị|trính\s+chị|chính\s+chị|chính\s+trị)\b", re.IGNORECASE), "Bộ Chính trị"),
+    (re.compile(r"\bbộnh\s+chị\b", re.IGNORECASE), "Bộ Chính trị"),
+    (re.compile(r"\bbộ\s+tại\s+chính\b", re.IGNORECASE), "Bộ Tài chính"),
+    (re.compile(r"\bchủ\s+thịch\b", re.IGNORECASE), "Chủ tịch"),
+    (re.compile(r"\bbí\s+thư\s+(?:châu\s+uân|chuân)\s+đảng\b", re.IGNORECASE), "Bí thư Trung ương Đảng"),
+    (re.compile(r"\b(?:mật\s+trận\s+tổ\s+quốc|mặt\s+trợ\s+tổ\s+quốc)\b", re.IGNORECASE), "Mặt trận Tổ quốc"),
+
+    # Nghi thức, thuật ngữ hành chính & lập pháp hay bị Faster-Whisper nhận nhầm
+    (re.compile(r"\bkính\s+thừa\b", re.IGNORECASE), "Kính thưa"),
+    (re.compile(r"\bChân\s+trọng\b"), "Trân trọng"),
+    (re.compile(r"\bchân\s+trọng\b", re.IGNORECASE), "trân trọng"),
+    (re.compile(r"\b(?:kinh\s+tra\s+thiệu|kính\s+chứ\s+thiệu)\b", re.IGNORECASE), "kính giới thiệu"),
+    (re.compile(r"\bvấn\s+đề\s+thực\s+kiến\b", re.IGNORECASE), "vấn đề thực tiễn"),
+    (re.compile(r"\bchủ\s+chương\b", re.IGNORECASE), "chủ trương"),
+    (re.compile(r"\bHồng\s+tâm\b"), "Trọng tâm"),
+    (re.compile(r"\bhồng\s+tâm\b", re.IGNORECASE), "trọng tâm"),
+    (re.compile(r"\bcan\s+cứ\b", re.IGNORECASE), "Căn cứ"),
+    (re.compile(r"\bnhóm\s+luận\s+dung\b", re.IGNORECASE), "nhóm nội dung"),
+    (re.compile(r"\b(?:giãn\s+luật|dự\s+án\s+lượt)\b", re.IGNORECASE), "dự án luật"),
+    (re.compile(r"\bgiữ\s+thảo\s+luật\b", re.IGNORECASE), "dự thảo luật"),
+    (re.compile(r"\bluật\s+tố\s+thuật\b", re.IGNORECASE), "Luật Tố tụng"),
+    (re.compile(r"\bquản\s+lý\s+dùi\s+do\b", re.IGNORECASE), "Quản lý rủi ro"),
+    (re.compile(r"\bvi\s+phạm\s+pháp\s+lượt\b", re.IGNORECASE), "quy phạm pháp luật"),
+    (re.compile(r"\b15\s+lượt\b", re.IGNORECASE), "15 luật"),
+    (re.compile(r"\bhạt\s+động\s+tố\s+tục\b", re.IGNORECASE), "hoạt động tố tụng"),
+    (re.compile(r"\bthể\s+nhán\s+hình\s+sự\b", re.IGNORECASE), "thi hành án hình sự"),
+    (re.compile(r"\bhai\s+bác\s+có\s+thẩm\s+tra\b", re.IGNORECASE), "hai báo cáo thẩm tra"),
+    (re.compile(r"\bthảo\s+lượng\s+xôi\s+nổi\b", re.IGNORECASE), "thảo luận sôi nổi"),
+    (re.compile(r"\bthảo\s+lượng,\s*tranh\s+lượng\b", re.IGNORECASE), "thảo luận, tranh luận"),
+    (re.compile(r"\bchí\s+phí\s+tương\s+thủ\b", re.IGNORECASE), "chi phí tuân thủ"),
+    (re.compile(r"\bđối\s+(?:tượng\s+đặt\s+thù|triêu\s+đặc\s+khó)\b", re.IGNORECASE), "đối tượng đặc thù"),
+    (re.compile(r"\bVên\s+cạnh\s+đó\b"), "Bên cạnh đó"),
+    (re.compile(r"\bvên\s+cạnh\s+đó\b", re.IGNORECASE), "bên cạnh đó"),
+    (re.compile(r"\bgia\s+chính\s+phủ\b", re.IGNORECASE), "giao Chính phủ"),
+    (re.compile(r"\bsự\s+đổi\b", re.IGNORECASE), "sửa đổi"),
+    (re.compile(r"\bchính\s+lý\b", re.IGNORECASE), "chỉnh lý"),
+    (re.compile(r"\bBộ\s+xung\b"), "Bổ sung"),
+    (re.compile(r"\bbộ\s+xung\b", re.IGNORECASE), "bổ sung"),
+    (re.compile(r"\blập\s+phát\b", re.IGNORECASE), "lập pháp"),
+    (re.compile(r"\btài\s+trình\b", re.IGNORECASE), "tờ trình"),
+    (re.compile(r"\bquán\s+kẹt\b", re.IGNORECASE), "quán triệt"),
+    (re.compile(r"\bkết\s+lượng\b", re.IGNORECASE), "kết luận"),
+    (re.compile(r"\bbảo\s+đảng\b", re.IGNORECASE), "bảo đảm"),
+    (re.compile(r"\bcây\s+thiện\b", re.IGNORECASE), "cải thiện"),
+    (re.compile(r"\bngàn\s+nghề\b", re.IGNORECASE), "ngành nghề"),
+    (re.compile(r"\btrạc\s+tự\b", re.IGNORECASE), "trật tự"),
+    (re.compile(r"\bdanh\s+nghiệp\b", re.IGNORECASE), "doanh nghiệp"),
+    (re.compile(r"\blãi\s+nạo\b", re.IGNORECASE), "lãnh đạo"),
+    (re.compile(r"\btoàn\s+quất\b", re.IGNORECASE), "toàn quốc"),
+    (re.compile(r"\bra\s+(?:xoát|sót)\b", re.IGNORECASE), "rà soát"),
+    (re.compile(r"\bsọn\s+thảo\b", re.IGNORECASE), "soạn thảo"),
+    (re.compile(r"\bđầu\s+tư\s+kinh\s+danh\b", re.IGNORECASE), "đầu tư kinh doanh"),
+    (re.compile(r"\bnước\s+nước\b", re.IGNORECASE), "đất nước"),
+    (re.compile(r"\btiếp\s+thua\b", re.IGNORECASE), "tiếp thu"),
+    (re.compile(r"\bthẩm\s+cha\b", re.IGNORECASE), "thẩm tra"),
+    (re.compile(r"\bthầm\s+quyền\b", re.IGNORECASE), "thẩm quyền"),
+
     # Lãnh đạo cấp cao & Chức danh
     (re.compile(r"\bphó\s+thử\s+tướng\b", re.IGNORECASE), "Phó Thủ tướng"),
     (re.compile(r"\bthử\s+tướng\b", re.IGNORECASE), "Thủ tướng"),
@@ -538,7 +632,6 @@ _VIETNAMESE_HOMOPHONE_RULES: list[tuple[re.Pattern, str]] = [
     (re.compile(r"\bchủ\s+tịch\s+nước\b", re.IGNORECASE), "Chủ tịch nước"),
     (re.compile(r"\bquốc\s+hội\b", re.IGNORECASE), "Quốc hội"),
     (re.compile(r"\bban\s+bí\s+thư\b", re.IGNORECASE), "Ban Bí thư"),
-    (re.compile(r"\bbộ\s+(?:trính|chính)\s+chị\b", re.IGNORECASE), "Bộ Chính trị"),
     (re.compile(r"\b(ủy\s+ban\s+kiểm\s+tra\s+trung\s+ương|ubkt\s+trung\s+ương)\b", re.IGNORECASE), "Ủy ban Kiểm tra Trung ương"),
     (re.compile(r"\bbộ\s+quốc\s+phòng\b", re.IGNORECASE), "Bộ Quốc phòng"),
 
@@ -567,6 +660,338 @@ _VIETNAMESE_HOMOPHONE_RULES: list[tuple[re.Pattern, str]] = [
     (re.compile(r"\bdữ\s+liệu\s+dân\s+cư\b", re.IGNORECASE), "dữ liệu dân cư"),
     (re.compile(r"\bcông\s+tác\s+cán\s+bộ\b", re.IGNORECASE), "công tác cán bộ"),
 ]
+
+# Bộ lọc câu lễ tân / chào hỏi không đưa vào diễn biến chính và bảng nhiệm vụ
+_PROTOCOL_GREETING_PATTERNS: list[re.Pattern] = [
+    re.compile(r"\bkính\s+thưa\b", re.IGNORECASE),
+    re.compile(r"\b(?:xin\s+)?trân\s+trọng\s+kính\s+mời\b", re.IGNORECASE),
+    re.compile(r"\b(?:xin\s+)?trân\s+trọng\s+kính\s+giới\s+thiệu\b", re.IGNORECASE),
+    re.compile(r"\bkính\s+giới\s+thiệu\b", re.IGNORECASE),
+    re.compile(r"\b(?:xin\s+)?kính\s+chúc\b", re.IGNORECASE),
+    re.compile(r"\bnhiệt\s+liệt\s+chào\s+mừng\b", re.IGNORECASE),
+    re.compile(r"\bchào\s+mừng\b", re.IGNORECASE),
+    re.compile(r"\bchào\s+cờ\b", re.IGNORECASE),
+    re.compile(r"\bkính\s+mời\b", re.IGNORECASE),
+]
+
+
+_LLM_META_LINE_PATTERNS: list[re.Pattern] = [
+    re.compile(r"\bchú\s+thích\s+gạch\s+đầu\s+dòng\b", re.IGNORECASE),
+    re.compile(r"\bgạch\s+đầu\s+dòng\s*:", re.IGNORECASE),
+    re.compile(r"^\s*(?:[-*•]\s*)?(?:\*\*)?dưới\s+đây\s+là\b", re.IGNORECASE),
+    re.compile(r"^\s*(?:[-*•]\s*)?(?:\*\*)?lưu\s+ý\s*:", re.IGNORECASE),
+    re.compile(r"^\s*(?:[-*•]\s*)?(?:\*\*)?(?:tóm\s+tắt\s+đoạn|kết\s+quả\s+tóm\s+tắt|ghi\s+chú\s+của\s+ai)\b", re.IGNORECASE),
+]
+
+_ABSURD_OR_BOILERPLATE_PATTERNS: list[re.Pattern] = [
+    re.compile(r"gửi\s+lời\s+chúc\s+tới\s+tổng\s+bí\s+thư", re.IGNORECASE),
+    re.compile(r"rất\s+vui\s+lòng\s+có\s+mặt\s+trong\s+ngày\s+hôm\s+nay", re.IGNORECASE),
+    re.compile(r"rất\s+hân\s+hạnh\s+được\s+có\s+mặt", re.IGNORECASE),
+    re.compile(r"gửi\s+lời\s+chào\s+trân\s+trọng", re.IGNORECASE),
+]
+
+_DOC_CODE_PATTERN = re.compile(r"\b\d{1,4}/\d{4}/[A-ZĐ][A-ZĐ0-9\-]{1,16}\b", re.IGNORECASE)
+
+
+def _strip_ungrounded_and_meta_lines(summary_text: str, raw_transcript: str) -> str:
+    """
+    Hậu kiểm chống ảo giác bắt buộc cho đầu ra Ollama Qwen2.5:1.5b:
+      1. Xóa mọi dòng meta-text của LLM ('Chú thích gạch đầu dòng', 'Gạch Đầu Dòng:', 'Dưới đây là', 'Lưu ý:').
+      2. Kiểm tra mọi mã văn bản dạng \\d+/\\d{4}/[A-ZĐ-]+ (vd: 05/2023/QĐ-BGDĐT, 05/2022/QĐ-TCHQ):
+         nếu mã đó KHÔNG tồn tại trong raw_transcript -> xóa bỏ dòng bịa đặt ngay lập tức.
+      3. Kiểm tra tên người bịa đặt trong ngoặc dạng '(cụ thể: <Họ Tên>)' không có trong transcript -> xóa bỏ.
+      4. Lọc lời thoại vô nghĩa/lệch vai ('gửi lời chúc tới Tổng Bí thư') và câu sáo rỗng ('rất vui lòng có mặt...').
+    """
+    if not summary_text or not summary_text.strip():
+        return ""
+
+    cleaned_ref = clean_vietnamese_transcript(raw_transcript or "")
+    ref_upper = cleaned_ref.upper()
+    ref_lower = cleaned_ref.lower()
+
+    kept_lines: list[str] = []
+    for raw_ln in summary_text.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            if kept_lines and kept_lines[-1] != "":
+                kept_lines.append("")
+            continue
+
+        # 1. Xóa mọi dòng meta-text của LLM
+        if any(p.search(ln) for p in _LLM_META_LINE_PATTERNS):
+            continue
+
+        # 2. Xóa mọi câu vô nghĩa / lệch vai / sáo rỗng
+        if any(p.search(ln) for p in _ABSURD_OR_BOILERPLATE_PATTERNS):
+            continue
+
+        # 3. Kiểm chứng mọi mã văn bản dạng \d+/\d{4}/[A-ZĐ-]+ đối chiếu với raw_transcript
+        doc_codes = _DOC_CODE_PATTERN.findall(ln)
+        if doc_codes:
+            ungrounded_code = any(code.upper() not in ref_upper for code in doc_codes)
+            if ungrounded_code:
+                logger.warning("🛡️ [Anti-Hallucination] Xóa dòng chứa mã văn bản bịa không có trong băng: %s", doc_codes)
+                continue
+
+        # 4. Kiểm chứng tên người cụ thể trong ngoặc "(cụ thể: Nguyễn Văn A)" có thật trong raw_transcript
+        fabricated_person = False
+        for m_name in re.finditer(
+            r"\(\s*cụ\s+thể\s*:\s*([A-ZÀ-Ỹ][a-zà-ỹ]+(?:\s+[A-ZÀ-Ỹ][a-zà-ỹ]+){1,4})\s*\)",
+            ln,
+        ):
+            person = m_name.group(1).strip()
+            if person.lower() not in ref_lower:
+                logger.warning("🛡️ [Anti-Hallucination] Xóa dòng chứa tên người bịa không có trong băng: %s", person)
+                fabricated_person = True
+                break
+        if fabricated_person:
+            continue
+
+        kept_lines.append(ln)
+
+    return "\n".join(kept_lines).strip()
+
+
+def _extract_extractive_anchors(clean_transcript: str, current_text: str, max_anchors: int = 8) -> list[str]:
+    """
+    Extractive Anchor cho chế độ Local Offline (qwen2.5:1.5b):
+    Bảo đảm các thực thể/tên diễn giả/tên dự án luật/số liệu trọng tâm có thật trong raw_transcript
+    không bị model nhỏ xóa mất khi nén tóm tắt.
+    """
+    if not clean_transcript:
+        return []
+    sentences = _split_real_sentences(clean_transcript)
+    if not sentences:
+        return []
+
+    cur_lower = (current_text or "").lower()
+    # Thu thập danh sách cụm neo trọng tâm có thật trong transcript (tên luật, chất/số hiệu đặc thù, chức danh + tên riêng)
+    anchor_probes: list[str] = []
+    # 1. Các tên dự án Luật có thật trong transcript
+    for m in re.finditer(r"\bLuật\s+[A-ZÀ-Ỹ][a-zà-ỹ]+(?:\s+[a-zà-ỹA-ZÀ-Ỹ]+){0,3}", clean_transcript):
+        term = m.group(0).strip(" ,.:;")
+        if len(term) >= 8 and term.lower() not in {a.lower() for a in anchor_probes}:
+            anchor_probes.append(term)
+    # 2. Các mã / thuật ngữ / số liệu nổi bật có thật trong transcript
+    for m in re.finditer(r"\b(?:N2O|198|141|\d{2,3}\s*(?:luật|nghị\s+quyết|điều|đại\s+biểu|%))\b", clean_transcript, re.IGNORECASE):
+        term = m.group(0).strip()
+        if term.lower() not in {a.lower() for a in anchor_probes}:
+            anchor_probes.append(term)
+    # 3. Các chức danh + tên riêng xuất hiện trong transcript
+    for m in re.finditer(
+        r"\b(?:Tổng\s+Bí\s+thư|Chủ\s+tịch\s+Quốc\s+hội|Phó\s+Chủ\s+tịch(?:\s+Thường\s+trực)?\s+Quốc\s+hội|"
+        r"Bộ\s+trưởng|Chủ\s+nhiệm|Tổng\s+Kiểm\s+toán)\s+([A-ZÀ-Ỹ][a-zà-ỹ]+(?:\s+[A-ZÀ-Ỹ][a-zà-ỹ]+){1,3})",
+        clean_transcript,
+    ):
+        person = m.group(1).strip()
+        if len(person) >= 6 and person.lower() not in {a.lower() for a in anchor_probes}:
+            anchor_probes.append(person)
+
+    missing_probes = [a for a in anchor_probes if a.lower() not in cur_lower]
+    if not missing_probes:
+        return []
+
+    scored_sents = _score_sentences_extractive(sentences)
+    scored_sents.sort(key=lambda x: x[0], reverse=True)
+
+    anchors_out: list[str] = []
+    covered: set[str] = set()
+    for _, _, sent in scored_sents:
+        if len(anchors_out) >= max_anchors:
+            break
+        s_low = sent.lower()
+        hits = [p for p in missing_probes if p.lower() not in covered and p.lower() in s_low]
+        if not hits:
+            continue
+        if len(sent.split()) > 55:
+            continue
+        anchors_out.append(f"- {sent}")
+        for h in hits:
+            covered.add(h.lower())
+
+    return anchors_out
+
+
+def _is_protocol_or_greeting_line(text: str) -> bool:
+    """Kiểm tra dòng/câu thuần lễ tân, chào hỏi, kính mời, chào cờ."""
+    if not text or not text.strip():
+        return True
+    s = text.strip()
+    return any(pat.search(s) for pat in _PROTOCOL_GREETING_PATTERNS)
+
+
+def _normalize_line_for_dedup(line: str) -> str:
+    """Chuẩn hóa chữ thường, bỏ dấu đầu dòng, markdown và dấu câu để so sánh trùng lặp."""
+    s = line.strip()
+    s = re.sub(r"^\s*(?:[-*•+–—]|(?:\d+\.){1,3})\s*", "", s)
+    s = re.sub(r"[#*`_~\"'“”‘’()\[\]{}:;,.!?/\\|]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip().lower()
+    return s
+
+
+def _trim_tail_phrase_repetition(line: str) -> str:
+    """Phát hiện và cắt gọn mẫu cụm từ ngắn lặp quá 2 lần liên tiếp (lỗi token loop của LLM nhỏ)."""
+    if not line or len(line) < 24:
+        return line
+    # Cắt cụm lặp theo dấu phẩy/chấm phẩy hoặc lặp nguyên cụm 3-14 từ >= 3 lần liên tiếp
+    cleaned = re.sub(
+        r"(\b[\wÀ-ỹĐđ]+(?:\s+[\wÀ-ỹĐđ]+){2,13}\b)(?:[.,;:\s]+\1){2,}",
+        r"\1",
+        line,
+        flags=re.IGNORECASE,
+    )
+    # Cắt câu lặp liên tiếp trên cùng 1 dòng (tách theo dấu chấm)
+    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", cleaned) if p.strip()]
+    if len(parts) > 1:
+        kept_parts: list[str] = []
+        seen_norms: list[str] = []
+        for p in parts:
+            np = _normalize_line_for_dedup(p)
+            if not np:
+                continue
+            if any(
+                np == prev or difflib.SequenceMatcher(None, np, prev).ratio() >= 0.85
+                for prev in seen_norms
+            ):
+                continue
+            seen_norms.append(np)
+            kept_parts.append(p)
+        cleaned = " ".join(kept_parts)
+    return cleaned.strip()
+
+
+def _deduplicate_minutes_lines(text: str) -> str:
+    """
+    Hậu xử lý bắt buộc cho MỌI đầu ra biên bản (Gemini, Ollama, Pure Extractive):
+      1. Xóa sạch mọi nhãn nội bộ 'Phần X/Y:' / 'Nội dung đoạn X/Y:' và tiểu mục lặp cứng của pha Map.
+      2. Tách các bullet bị dính trên cùng dòng và cắt gọn cụm từ lặp ở cuối chuỗi.
+      3. Khử toàn bộ dòng trùng lặp nguyên văn (toàn văn) và dòng tương đồng >= 0.80
+         (SequenceMatcher hoặc Jaccard token overlap) trong cùng mục.
+      4. Loại bỏ câu lễ tân/chào hỏi rỗng nghĩa khỏi Phần II và Phần III.
+    """
+    if not text or not text.strip():
+        return ""
+
+    # Áp lại chuẩn chính tả đồng âm nhẹ nhàng để không sót lỗi Whisper
+    work = text
+    for pattern, replacement in _VIETNAMESE_HOMOPHONE_RULES:
+        work = pattern.sub(replacement, work)
+
+    # Xóa nhãn nội bộ "### Phần 1/21:", "Phần 1/21:", "Nội dung đoạn 1/21:"
+    work = re.sub(
+        r"(?im)^\s*(?:#+\s*)?(?:\*\*)?(?:Phần|Nội\s+dung\s+đoạn)\s+\d+\s*/\s*\d+\s*:?(?:\*\*)?\s*$",
+        "",
+        work,
+    )
+    work = re.sub(
+        r"(?im)^\s*(?:#+\s*)?(?:\*\*)?(?:Phần|Nội\s+dung\s+đoạn)\s+\d+\s*/\s*\d+\s*:\s*(?:\*\*)?",
+        "",
+        work,
+    )
+    # Tách bullet bị LLM nối liền trên 1 dòng (vd: "• A • B • C")
+    work = re.sub(r"\s+([•])\s+", r"\n- ", work)
+
+    # Nhận diện các tiêu đề lặp cứng do pha Map lỡ sinh
+    rigid_map_header_re = re.compile(
+        r"^(?:[-*•]\s*)?(?:\*\*)?(?:\d+[.)]\s*)?(?:"
+        r"(?:ai\s+phát\s+biểu|chủ\s+trì(?:\s*/\s*phát\s+biểu)?|"
+        r"nội\s+dung\s+(?:báo\s+cáo|thảo\s+luận|chính)[^:\n]{0,40}|"
+        r"các\s+(?:yêu\s+cầu|đề\s+nghị|kiến\s+nghị|nhiệm\s+vụ)[^:\n]{0,40})"
+        r")(?:\*\*)?\s*:?\s*$",
+        re.IGNORECASE,
+    )
+    roman_header_re = re.compile(r"^(?:#+\s*|\*\*\s*)?(?:I|II|III)\.\s+", re.IGNORECASE)
+    sub_header_re = re.compile(r"^(?:\*\*)?\d+\.\s+[^\n]{4,120}(?:\*\*)?$")
+
+    raw_lines = work.splitlines()
+    out_lines: list[str] = []
+    current_section = 0  # 1, 2, 3
+    global_seen_exact: set[str] = set()
+    section_seen: list[tuple[str, set[str]]] = []
+
+    for raw_ln in raw_lines:
+        ln = raw_ln.strip()
+        if not ln:
+            if out_lines and out_lines[-1] != "":
+                out_lines.append("")
+            continue
+
+        # Xóa mốc thời gian [MM:SS] thô nếu còn sót trong biên bản
+        ln = re.sub(r"^\s*\[\d{1,2}:\d{2}(?::\d{2})?\]\s*", "", ln).strip()
+        if not ln:
+            continue
+
+        # Tiêu đề mục La Mã chính (I., II., III.) -> reset bộ nhớ trùng lặp theo mục
+        if roman_header_re.match(ln):
+            clean_h = re.sub(r"^#+\s*", "", ln).strip()
+            clean_h = re.sub(r"^\*\*(.+)\*\*$", r"\1", clean_h).strip()
+            if re.match(r"^I\.\s+", clean_h, re.IGNORECASE):
+                current_section = 1
+            elif re.match(r"^II\.\s+", clean_h, re.IGNORECASE):
+                current_section = 2
+            elif re.match(r"^III\.\s+", clean_h, re.IGNORECASE):
+                current_section = 3
+            h_norm = _normalize_line_for_dedup(clean_h)
+            if h_norm in global_seen_exact:
+                continue
+            global_seen_exact.add(h_norm)
+            section_seen = []
+            if out_lines and out_lines[-1] != "":
+                out_lines.append("")
+            out_lines.append(clean_h)
+            continue
+
+        # Bỏ tiểu mục cứng lặp lại từ pha Map
+        if rigid_map_header_re.match(ln):
+            continue
+
+        # Cắt mẫu lặp cụm từ ngắn trong cùng 1 dòng
+        ln = _trim_tail_phrase_repetition(ln)
+        if not ln:
+            continue
+
+        # Không lọc câu lễ tân ở Phần I (vì Thành phần tham dự có thể nêu danh sách đại biểu)
+        if current_section in (2, 3) and _is_protocol_or_greeting_line(ln):
+            continue
+
+        norm = _normalize_line_for_dedup(ln)
+        if not norm or len(norm) < 4:
+            continue
+
+        # Chặn tuyệt đối dòng trùng lặp nguyên văn trên toàn biên bản
+        if norm in global_seen_exact:
+            continue
+
+        # So sánh độ tương đồng >= 0.80 trong cùng mục (trừ các trường metadata ngắn ở Phần I)
+        is_meta_field = current_section == 1 and bool(
+            re.match(r"^(?:[-*•]\s*)?(?:thời\s+gian|địa\s+điểm|chủ\s+trì|thư\s+ký|thành\s+phần)\s*:", ln, re.IGNORECASE)
+        )
+        tokens = set(re.findall(r"[a-zà-ỹ0-9]{2,}", norm))
+
+        is_dup = False
+        if not is_meta_field and not sub_header_re.match(ln):
+            for prev_norm, prev_tokens in section_seen:
+                if prev_tokens and tokens:
+                    union_len = len(tokens | prev_tokens)
+                    if union_len > 0 and (len(tokens & prev_tokens) / union_len) >= 0.80:
+                        is_dup = True
+                        break
+                # Chỉ chạy SequenceMatcher khi độ dài hai chuỗi tương đương để tối ưu tốc độ
+                len_ratio = min(len(norm), len(prev_norm)) / max(len(norm), len(prev_norm), 1)
+                if len_ratio >= 0.72 and difflib.SequenceMatcher(None, norm, prev_norm).ratio() >= 0.80:
+                    is_dup = True
+                    break
+
+        if is_dup:
+            continue
+
+        global_seen_exact.add(norm)
+        section_seen.append((norm, tokens))
+        out_lines.append(ln)
+
+    result = "\n".join(out_lines).strip()
+    result = re.sub(r"\n{3,}", "\n\n", result)
+    return result
 
 
 def clean_vietnamese_transcript(text: str) -> str:
@@ -713,15 +1138,151 @@ async def _upload_to_gemini_files_api(
         }
 
 
+async def _probe_single_tcp(host: str, port: int, timeout_sec: float) -> bool:
+    """Kiểm tra kết nối TCP nhẹ tới một host:port bằng asyncio.open_connection."""
+    writer = None
+    try:
+        _, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port),
+            timeout=timeout_sec,
+        )
+        return True
+    except Exception:
+        return False
+    finally:
+        if writer is not None:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+
+async def _tcp_connectivity_probe(timeout_sec: float = 1.2) -> bool:
+    """
+    Kiểm tra song song TCP tới generativelanguage.googleapis.com:443 và 1.1.1.1:443.
+    Trả về True ngay khi một host phản hồi; trả False nếu cả hai thất bại trong timeout_sec.
+    """
+    tasks = [
+        asyncio.create_task(_probe_single_tcp("generativelanguage.googleapis.com", 443, timeout_sec)),
+        asyncio.create_task(_probe_single_tcp("1.1.1.1", 443, timeout_sec)),
+    ]
+    try:
+        pending = set(tasks)
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                try:
+                    if t.result():
+                        for p in pending:
+                            p.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+                        return True
+                except Exception:
+                    pass
+        return False
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _network_watchdog(
+    interval_sec: float = 0.8,
+    probe_timeout: float = 1.2,
+    max_consecutive_failures: int = 2,
+) -> None:
+    """
+    Coroutine watchdog chạy song song với HTTP request gửi tới Gemini.
+    Lặp kiểm tra TCP mỗi 0.8s (timeout 1.2s). Nếu thất bại 2 lần liên tiếp (tổng <= 2.2s),
+    kết thúc ngay để caller cancel() request half-open socket và chuyển nóng sang Local AI.
+    """
+    consecutive_failures = 0
+    while True:
+        # Lần xác nhận thứ 2 dùng timeout gọn (0.9s) để tổng thời gian phát hiện luôn <= 2.2s
+        effective_timeout = probe_timeout if consecutive_failures == 0 else min(probe_timeout, 0.9)
+        is_alive = await _tcp_connectivity_probe(timeout_sec=effective_timeout)
+        if is_alive:
+            consecutive_failures = 0
+            await asyncio.sleep(interval_sec)
+        else:
+            consecutive_failures += 1
+            logger.warning(
+                "⚠️ [Network Watchdog] TCP probe thất bại lần %d/%d",
+                consecutive_failures,
+                max_consecutive_failures,
+            )
+            if consecutive_failures >= max_consecutive_failures:
+                return
+            await asyncio.sleep(0.1)
+
+
+async def _post_with_watchdog(
+    client: httpx.AsyncClient,
+    url: str,
+    payload: dict[str, Any],
+    meeting_id: int = 0,
+) -> httpx.Response:
+    """
+    Gửi POST tới Gemini song song với Network Watchdog chống treo half-open socket 150s khi tắt WiFi.
+    - Nếu watchdog lỗi 2 lần liên tiếp (<= 2.2s): cancel() task HTTP, đánh dấu offline,
+      cập nhật PROGRESS_STORE[meeting_id]['current_engine'] = 'local' và ném ConnectionError.
+    - Nếu watchdog vẫn online mà Gemini bị ReadTimeout: để nguyên exception để chuyển model kế tiếp.
+    """
+    req_task = asyncio.create_task(client.post(url, json=payload))
+    wd_task = asyncio.create_task(
+        _network_watchdog(interval_sec=0.8, probe_timeout=1.2, max_consecutive_failures=2)
+    )
+    try:
+        done, _ = await asyncio.wait(
+            {req_task, wd_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if wd_task in done and not req_task.done():
+            req_task.cancel()
+            try:
+                await req_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            _mark_network_offline()
+            if meeting_id > 0:
+                update_progress(
+                    meeting_id,
+                    current_engine="local",
+                    engine_used="local",
+                    current_step_detail="Network Watchdog phát hiện mất kết nối Internet — đang chuyển nóng sang Local AI...",
+                )
+            raise ConnectionError(
+                "Network Watchdog phát hiện mất kết nối Internet (2 lần kiểm tra TCP liên tiếp thất bại) — chuyển nóng sang Local AI."
+            )
+
+        if not wd_task.done():
+            wd_task.cancel()
+            try:
+                await wd_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        return req_task.result()
+    finally:
+        for t in (req_task, wd_task):
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(req_task, wd_task, return_exceptions=True)
+
+
 async def _call_gemini_generate_content(
     parts: list[dict[str, Any]],
     system_instruction: str | None = None,
     response_mime_type: str | None = None,
     api_key: str | None = None,
     models_override: list[str] | None = None,
+    meeting_id: int = 0,
 ) -> str:
     """
-    Gọi Gemini generateContent với cơ chế tự động dò model và fallback qua danh sách model.
+    Gọi Gemini generateContent với cơ chế tự động dò model, fallback qua danh sách model
+    và Network Watchdog chống treo half-open socket khi mất WiFi giữa chừng (<= 2.2s).
     Tự động áp dụng maxOutputTokens 65536 cho các model 2.5/3.x và temperature 0.1.
     """
     key = api_key or _GEMINI_API_KEY
@@ -729,6 +1290,8 @@ async def _call_gemini_generate_content(
         raise ValueError("Chưa cấu hình GEMINI_API_KEY.")
 
     if not check_internet_available(timeout_sec=2.0):
+        if meeting_id > 0:
+            update_progress(meeting_id, current_engine="local", engine_used="local")
         raise ConnectionError("No WiFi detected. Falling back to Local Whisper & Ollama")
 
     if models_override:
@@ -737,9 +1300,9 @@ async def _call_gemini_generate_content(
         discovered = await _get_available_gemini_models_async(key)
         model_list = discovered if discovered else list(GEMINI_PRIORITY_MODELS)
 
-    # Connect timeout 2.5s & read/write timeout 90s/20s để phát hiện rớt mạng giữa chừng tức thì
-    fast_timeout = httpx.Timeout(90.0, connect=2.5, write=20.0)
-    async with httpx.AsyncClient(timeout=fast_timeout) as client:
+    # Connect timeout 4.0s để phát hiện mất mạng nhanh, Read timeout 150.0s được bảo vệ bởi Network Watchdog (<= 2.2s)
+    api_timeout = httpx.Timeout(150.0, connect=4.0, write=30.0)
+    async with httpx.AsyncClient(timeout=api_timeout) as client:
         last_error = None
         for model in model_list:
             # Quy chuẩn maxOutputTokens: 65536 cho dòng 2.5/3.x/latest, 8192 cho 2.0/1.5
@@ -770,16 +1333,23 @@ async def _call_gemini_generate_content(
 
             try:
                 logger.info("🤖 [Gemini API] Gửi yêu cầu tới model: %s (maxTokens: %d, temp: 0.1)...", model, max_tokens)
-                res = await client.post(url, json=body)
+                res = await _post_with_watchdog(client, url, body, meeting_id=meeting_id)
                 if res.status_code == 200:
                     data = res.json()
                     candidates = data.get("candidates", [])
                     if candidates and "content" in candidates[0]:
                         parts_out = candidates[0]["content"].get("parts", [])
-                        text_parts = [p.get("text", "") for p in parts_out if "text" in p]
+                        text_parts = [p.get("text", "") for p in parts_out if "text" in p and not p.get("thought")]
                         output_text = "".join(text_parts).strip()
-                        logger.info("✅ [Gemini API] Model '%s' phản hồi thành công (%d ký tự).", model, len(output_text))
-                        return output_text
+                        if output_text:
+                            logger.info("✅ [Gemini API] Model '%s' phản hồi thành công (%d ký tự).", model, len(output_text))
+                            return output_text
+                    logger.error(
+                        "❌ [Gemini API] Model '%s' trả HTTP 200 nhưng không có nội dung text hợp lệ. Response body: %s",
+                        model,
+                        res.text[:600],
+                    )
+                    last_error = f"HTTP 200 empty/blocked on {model}: {res.text[:300]}"
                 elif res.status_code == 400 and "JSON mode is not enabled" in res.text:
                     logger.info("🔄 [Gemini API] Model '%s' không hỗ trợ ép JSON mode. Chuyển sang plain text...", model)
                     body_no_json = dict(body)
@@ -787,29 +1357,66 @@ async def _call_gemini_generate_content(
                         "temperature": 0.1,
                         "maxOutputTokens": max_tokens,
                     }
-                    res_retry = await client.post(url, json=body_no_json)
+                    res_retry = await _post_with_watchdog(client, url, body_no_json, meeting_id=meeting_id)
                     if res_retry.status_code == 200:
                         data = res_retry.json()
                         candidates = data.get("candidates", [])
                         if candidates and "content" in candidates[0]:
                             parts_out = candidates[0]["content"].get("parts", [])
-                            text_parts = [p.get("text", "") for p in parts_out if "text" in p]
+                            text_parts = [p.get("text", "") for p in parts_out if "text" in p and not p.get("thought")]
                             output_text = "".join(text_parts).strip()
-                            return output_text
-                    last_error = f"HTTP {res_retry.status_code}: {res_retry.text[:200]}"
+                            if output_text:
+                                return output_text
+                    logger.error(
+                        "❌ [Gemini API] Retry plain text model '%s' thất bại | HTTP %d | Body: %s",
+                        model,
+                        res_retry.status_code,
+                        res_retry.text[:600],
+                    )
+                    last_error = f"HTTP {res_retry.status_code}: {res_retry.text[:300]}"
                 else:
-                    logger.warning("⚠️ [Gemini API] Model '%s' trả về HTTP %d: %s", model, res.status_code, res.text[:200])
-                    last_error = f"HTTP {res.status_code}: {res.text[:200]}"
+                    logger.error(
+                        "❌ [Gemini API] Model '%s' lỗi | HTTP %d | Response body: %s",
+                        model,
+                        res.status_code,
+                        res.text[:600],
+                    )
+                    last_error = f"HTTP {res.status_code}: {res.text[:300]}"
                     if res.status_code in (429, 503):
                         await asyncio.sleep(1.0)
-            except (httpx.ConnectError, httpx.TimeoutException) as net_err:
+            except (httpx.ConnectError, httpx.ConnectTimeout) as net_err:
+                logger.error(
+                    "❌ [Gemini API] Mất kết nối mạng (ConnectError/ConnectTimeout) tới model '%s': %s\n%s",
+                    model,
+                    net_err,
+                    traceback.format_exc(),
+                )
                 _mark_network_offline()
-                raise ConnectionError("No WiFi detected. Falling back to Local Whisper & Ollama") from net_err
+                if meeting_id > 0:
+                    update_progress(meeting_id, current_engine="local", engine_used="local")
+                raise ConnectionError(f"Mất kết nối tới Google Gemini API: {net_err}") from net_err
+            except ConnectionError:
+                raise
+            except httpx.TimeoutException as read_timeout_err:
+                # ReadTimeout/WriteTimeout khi watchdog vẫn thông mạng -> chỉ đổi model kế tiếp (KHÔNG đánh dấu mất mạng)
+                logger.error(
+                    "⚠️ [Gemini API] Model '%s' bị timeout (%s) dù mạng vẫn thông. Thử model dự phòng tiếp theo...\n%s",
+                    model,
+                    type(read_timeout_err).__name__,
+                    traceback.format_exc(),
+                )
+                last_error = f"{type(read_timeout_err).__name__} on {model}: {read_timeout_err}"
+                continue
             except Exception as exc:
-                logger.warning("⚠️ [Gemini API] Lỗi kết nối model '%s': %s", model, exc)
+                logger.error(
+                    "❌ [Gemini API] Lỗi ngoại lệ khi gọi model '%s': %s\n%s",
+                    model,
+                    exc,
+                    traceback.format_exc(),
+                )
                 last_error = str(exc)
 
-        raise RuntimeError(f"Tất cả các Gemini model đều không phản hồi: {last_error}")
+        raise RuntimeError(f"Tất cả các Gemini model đều thất bại: {last_error}")
 
 
 def _slice_audio_file(file_path: str, chunk_duration_sec: int = 240) -> list[dict[str, Any]]:
@@ -871,29 +1478,61 @@ def _slice_audio_file(file_path: str, chunk_duration_sec: int = 240) -> list[dic
         }
 
     chunk_start_sec = 0.0
-    for frame in input_container.decode(input_stream):
-        resampled_frames = resampler.resample(frame)
-        for rf in resampled_frames:
-            current_chunk_frames.append(rf)
-            current_samples += rf.samples
-            if current_samples >= samples_per_chunk:
-                chunk_end_sec = chunk_start_sec + (current_samples / 16000.0)
-                chunks.append(encode_mp3_chunk(current_chunk_frames, chunk_idx, chunk_start_sec, chunk_end_sec))
-                chunk_idx += 1
-                chunk_start_sec = chunk_end_sec
-                current_chunk_frames = []
-                current_samples = 0
-
-    if current_chunk_frames:
-        chunk_end_sec = chunk_start_sec + (current_samples / 16000.0)
-        chunks.append(encode_mp3_chunk(current_chunk_frames, chunk_idx, chunk_start_sec, chunk_end_sec))
-
-    input_container.close()
+    try:
+        for packet in input_container.demux(input_stream):
+            if packet.dts is None:
+                continue
+            try:
+                decoded_frames = packet.decode()
+            except Exception as pkt_err:
+                logger.warning("⚠️ [PyAV] Bỏ qua audio packet lỗi tại %.1fs: %s", chunk_start_sec, pkt_err)
+                continue
+            for frame in decoded_frames:
+                resampled_frames = resampler.resample(frame)
+                for rf in resampled_frames:
+                    current_chunk_frames.append(rf)
+                    current_samples += rf.samples
+                    if current_samples >= samples_per_chunk:
+                        chunk_end_sec = chunk_start_sec + (current_samples / 16000.0)
+                        chunks.append(encode_mp3_chunk(current_chunk_frames, chunk_idx, chunk_start_sec, chunk_end_sec))
+                        chunk_idx += 1
+                        chunk_start_sec = chunk_end_sec
+                        current_chunk_frames = []
+                        current_samples = 0
+    finally:
+        # Flush decoder buffer
+        try:
+            for rf in resampler.resample(None):
+                current_chunk_frames.append(rf)
+                current_samples += rf.samples
+        except Exception:
+            pass
+        if current_chunk_frames:
+            chunk_end_sec = chunk_start_sec + (current_samples / 16000.0)
+            chunks.append(encode_mp3_chunk(current_chunk_frames, chunk_idx, chunk_start_sec, chunk_end_sec))
+        input_container.close()
     return chunks
 
 
+# Cấu hình Silero VAD dịu nhẹ: không cắt nhầm giọng nói sau đoạn nhạc mở đầu (Quốc ca/nhạc hiệu) hoặc khoảng lặng 20-40s
+_GENTLE_VAD_PARAMS: dict[str, Any] = {
+    "threshold": 0.35,
+    "min_silence_duration_ms": 1200,
+    "speech_pad_ms": 500,
+    "min_speech_duration_ms": 200,
+}
+
+
+def _strip_timestamps_for_length_check(text: str) -> str:
+    """Loại bỏ các mốc thời gian [MM:SS] / [HH:MM:SS] để đo đúng độ dài nội dung lời thoại thực."""
+    if not text:
+        return ""
+    no_ts = re.sub(r"\[\d{1,2}:\d{2}(?::\d{2})?\]", " ", text)
+    return re.sub(r"\s+", " ", no_ts).strip()
+
+
 def _transcribe_chunk_whisper(chunk_bytes: bytes) -> str:
-    """Fallback gỡ băng một chunk âm thanh bằng faster-whisper cục bộ (hỗ trợ hạ cấp GPU -> CPU an toàn)."""
+    """Fallback gỡ băng một chunk âm thanh bằng faster-whisper cục bộ (chống cắt nhầm khi có nhạc mở đầu/khoảng lặng dài)."""
     global _whisper_model_instance
     import tempfile
 
@@ -906,33 +1545,48 @@ def _transcribe_chunk_whisper(chunk_bytes: bytes) -> str:
                 if attempt == 1:
                     model = _get_whisper_model(force_cpu=False)
                     beam_size = 3
-                    use_vad = True
+                    vad_configs = [(True, _GENTLE_VAD_PARAMS), (False, None)]
                 else:
                     logger.warning("🛡️ [Whisper Chunk Fallback] Hạ cấp sang CPU int8 cho phân đoạn âm thanh...")
                     _whisper_model_instance = None
                     gc.collect()
                     model = _get_whisper_model(force_cpu=True, model_size_override=WHISPER_MODEL_FALLBACK)
                     beam_size = 2
-                    use_vad = False
+                    vad_configs = [(False, None)]
 
-                segments, _ = model.transcribe(
-                    tf_path,
-                    language="vi",
-                    beam_size=beam_size,
-                    condition_on_previous_text=False,
-                    vad_filter=use_vad,
-                    initial_prompt=WHISPER_INITIAL_PROMPT,
-                )
-                lines = []
-                for s in segments:
-                    txt = s.text.strip()
-                    if txt:
-                        lines.append(f"[{int(s.start)//60:02d}:{int(s.start)%60:02d}] {txt}")
+                lines: list[str] = []
+                for use_vad, vad_params in vad_configs:
+                    segments, _ = model.transcribe(
+                        tf_path,
+                        language="vi",
+                        beam_size=beam_size,
+                        condition_on_previous_text=False,
+                        vad_filter=use_vad,
+                        vad_parameters=vad_params,
+                        initial_prompt=WHISPER_INITIAL_PROMPT,
+                    )
+                    lines = []
+                    for s in segments:
+                        txt = s.text.strip()
+                        if txt:
+                            lines.append(f"[{int(s.start)//60:02d}:{int(s.start)%60:02d}] {txt}")
+                    content_len = len(_strip_timestamps_for_length_check("\n".join(lines)))
+                    if content_len >= 15 or not use_vad:
+                        break
+                    logger.warning(
+                        "⚠️ [Whisper Chunk] VAD lọc ra quá ít thoại (%d ký tự — nghi có nhạc mở đầu/khoảng lặng dài). Thử lại với vad_filter=False...",
+                        content_len,
+                    )
                 gc.collect()
                 return "\n".join(lines)
             except Exception as attempt_err:
+                logger.error(
+                    "⚠️ [Whisper Chunk] Lỗi lượt %d: %s\n%s",
+                    attempt,
+                    attempt_err,
+                    traceback.format_exc(),
+                )
                 if attempt == 1:
-                    logger.warning("⚠️ [Whisper Chunk] Lỗi lượt 1 (%s). Thử lại trên CPU...", attempt_err)
                     continue
                 raise attempt_err
         return ""
@@ -1026,18 +1680,20 @@ async def _gemini_transcribe_audio(file_path: str, meeting_id: int = 0) -> dict[
                     parts=[audio_part, {"text": stt_prompt}],
                     api_key=_GEMINI_API_KEY,
                     models_override=GEMINI_AUDIO_MODELS,
+                    meeting_id=meeting_id,
                 )
-            except (httpx.ConnectError, httpx.TimeoutException, ConnectionError, Exception) as chunk_err:
-                # Chuyển đổi nóng (Seamless Swapping) sang Local AI ngay tại chunk thứ i
+            except (httpx.ConnectError, httpx.ConnectTimeout, ConnectionError) as net_err:
+                # Chỉ đánh dấu mất mạng khi thực sự là lỗi kết nối mạng
                 _mark_network_offline()
                 current_engine = "local"
-                logger.warning(
-                    "🔄 [Mid-Process Fallback] Rớt mạng / lỗi Gemini tại chunk %d/%d (%s). "
-                    "Chuyển nóng current_engine='local' và bóc băng ngay phân đoạn %d bằng faster-whisper.",
+                logger.error(
+                    "🔄 [Mid-Process Fallback] Mất kết nối mạng tại chunk %d/%d (%s). "
+                    "Chuyển nóng current_engine='local' và bóc băng phân đoạn %d bằng faster-whisper.\n%s",
                     c_idx + 1,
                     total_chunks,
-                    chunk_err,
+                    net_err,
                     c_idx + 1,
+                    traceback.format_exc(),
                 )
                 if meeting_id > 0:
                     update_progress(
@@ -1054,14 +1710,46 @@ async def _gemini_transcribe_audio(file_path: str, meeting_id: int = 0) -> dict[
                 try:
                     chunk_raw = await asyncio.to_thread(_transcribe_chunk_whisper, chunk["audio_bytes"])
                 except Exception as w_err:
-                    logger.error("❌ Cả Gemini và Local Whisper đều thất bại trên chunk %d/%d: %s", c_idx + 1, total_chunks, w_err)
+                    logger.error(
+                        "❌ Cả Gemini và Local Whisper đều thất bại trên chunk %d/%d: %s\n%s",
+                        c_idx + 1,
+                        total_chunks,
+                        w_err,
+                        traceback.format_exc(),
+                    )
+                    chunk_raw = ""
+            except Exception as chunk_err:
+                # Lỗi API/model trên riêng chunk này -> log đầy đủ traceback, fallback Whisper cho chunk này nhưng giữ Gemini nếu mạng còn
+                logger.error(
+                    "⚠️ [Gemini Chunk Error] Lỗi Gemini tại chunk %d/%d (%s). Fallback Local Whisper cho chunk này.\n%s",
+                    c_idx + 1,
+                    total_chunks,
+                    chunk_err,
+                    traceback.format_exc(),
+                )
+                try:
+                    chunk_raw = await asyncio.to_thread(_transcribe_chunk_whisper, chunk["audio_bytes"])
+                except Exception as w_err:
+                    logger.error(
+                        "❌ Cả Gemini và Local Whisper đều thất bại trên chunk %d/%d: %s\n%s",
+                        c_idx + 1,
+                        total_chunks,
+                        w_err,
+                        traceback.format_exc(),
+                    )
                     chunk_raw = ""
         else:
             # Đã chuyển sang Local AI ở chunk trước -> dùng trực tiếp faster-whisper cho các chunk i+1..N
             try:
                 chunk_raw = await asyncio.to_thread(_transcribe_chunk_whisper, chunk["audio_bytes"])
             except Exception as w_err:
-                logger.error("❌ Local Whisper thất bại trên chunk %d/%d: %s", c_idx + 1, total_chunks, w_err)
+                logger.error(
+                    "❌ Local Whisper thất bại trên chunk %d/%d: %s\n%s",
+                    c_idx + 1,
+                    total_chunks,
+                    w_err,
+                    traceback.format_exc(),
+                )
                 chunk_raw = ""
 
         # Chuẩn hóa mốc thời gian [MM:SS] offset theo chunk_start_sec
@@ -1102,6 +1790,11 @@ async def _gemini_transcribe_audio(file_path: str, meeting_id: int = 0) -> dict[
 
     full_transcript = "\n".join(all_transcript_lines)
     cleaned_transcript = clean_vietnamese_transcript(full_transcript)
+    if len(_strip_timestamps_for_length_check(cleaned_transcript)) < MIN_VALID_TRANSCRIPT_CHARS:
+        raise ValueError(
+            f"Bản gỡ băng quá ngắn ({len(_strip_timestamps_for_length_check(cleaned_transcript))} ký tự < {MIN_VALID_TRANSCRIPT_CHARS} ký tự). "
+            "Tệp âm thanh có thể bị hỏng, quá nhỏ hoặc chỉ chứa nhạc nền/khoảng lặng."
+        )
     elapsed = time.perf_counter() - start_time
     final_engine = current_engine
 
@@ -1209,29 +1902,36 @@ async def _gemini_generate_minutes_and_tasks(
                 current_step_detail=f"Đang tổng hợp biên bản (phân đoạn {s_idx + 1}/{total_segments})...",
             )
 
-        segment_prompt = f"""Bạn là Thư ký cấp cao phụ trách lập biên bản các cuộc họp hành chính, chính phủ, doanh nghiệp lớn tại Việt Nam theo Nghị định 30/2020/NĐ-CP.
-Dưới đây là một phân đoạn lời thoại bóc băng nguyên văn từ cuộc họp:
+        segment_system = (
+            "Bạn là Thư ký cấp cao lập biên bản cuộc họp tại Việt Nam theo Nghị định 30/2020/NĐ-CP.\n"
+            f"{_STRICT_GROUNDING_RULES}\n"
+            "5. KHÔNG tự sinh tiêu đề mục La Mã 'I.', 'II.', 'III.', KHÔNG ghi nhãn 'Phần X/Y:' và KHÔNG lặp lại "
+            "các tiêu đề cứng '1. Chủ trì / 2. Nội dung / 3. Yêu cầu'.\n"
+            "6. CẤM chép lại câu chào hỏi, lễ tân ('Kính thưa...', 'Xin trân trọng kính giới thiệu...', 'Xin kính chúc...', 'nhiệt liệt chào mừng...')."
+        )
+        segment_prompt = f"""Dưới đây là một phân đoạn lời thoại bóc băng nguyên văn từ cuộc họp:
 ---
 {segment_content}
 ---
 
-Yêu cầu biên soạn tường thuật chi tiết (Human Secretary Narrative Style - Zero Hallucination):
-1. Phân tích sâu sắc và tường thuật toàn văn chi tiết diễn biến trong phân đoạn này.
-2. Nêu rõ tên và chức danh người phát biểu (nếu có trong lời thoại).
-3. Tường thuật đầy đủ từng luận điểm, tờ trình, báo cáo, số liệu thống kê (% tỷ lệ, định mức, số hiệu điều luật/nghị định).
-4. Tường thuật chi tiết các ý kiến tranh luận, ý kiến phản biện và phương án lựa chọn đề xuất.
-5. Văn phong chính luận trang trọng, đĩnh đạc, câu từ mạch lạc (ví dụ: "Phát biểu thảo luận, đồng chí... đã phân tích...", "Về nội dung này, cuộc họp ghi nhận ý kiến của...").
-6. Dung lượng yêu cầu: Tối thiểu 350 - 700 từ cho phân đoạn này. Tuyệt đối KHÔNG tóm tắt sơ sài vài gạch đầu dòng.
-7. Tuyệt đối KHÔNG bịa đặt thông tin không có trong lời thoại. Chỉ trả về nội dung biên bản tường thuật của phân đoạn này."""
+Yêu cầu tóm tắt cô đọng, súc tích (chỉ bám sát 100% lời thoại trên):
+1. Xuất đúng **3 đến 5 gạch đầu dòng cô đọng nhất** (tổng tối đa 120–150 từ cho phân đoạn này).
+2. Bảo toàn chính xác mọi tên riêng, chức danh, cơ quan, tên dự án luật/tờ trình/nghị định và số liệu cụ thể (tỷ lệ %, số lượng, điều khoản, ngày tháng).
+3. Bỏ qua hoàn toàn lời chào hỏi, kính thưa, giới thiệu lễ tân. Không lặp lại ý đã nêu.
+4. Chỉ trả về các gạch đầu dòng (`- ...`), không in tiêu đề phụ hay lời bình."""
 
         try:
             narrative_text = await _call_gemini_generate_content(
                 parts=[{"text": segment_prompt}],
+                system_instruction=segment_system,
                 api_key=_GEMINI_API_KEY,
                 models_override=GEMINI_TEXT_MODELS,
+                meeting_id=meeting_id,
             )
-            narrative_sections.append(narrative_text.strip())
-        except (httpx.ConnectError, httpx.TimeoutException, ConnectionError) as conn_err:
+            # Gỡ bỏ các tiêu đề La Mã đầu dòng nếu LLM lỡ sinh để tránh lồng đề mục
+            cleaned_narrative = re.sub(r"(?m)^\s*(?:#+\s*)?(?:I|II|III)\.\s+.*$", "", narrative_text).strip()
+            narrative_sections.append(cleaned_narrative or narrative_text.strip())
+        except (httpx.ConnectError, httpx.ConnectTimeout, ConnectionError) as conn_err:
             _mark_network_offline()
             if meeting_id > 0:
                 update_progress(
@@ -1241,11 +1941,17 @@ Yêu cầu biên soạn tường thuật chi tiết (Human Secretary Narrative S
                     current_engine="local",
                     engine_used="local",
                 )
-            logger.warning("No WiFi detected. Falling back to Local Whisper & Ollama")
+            logger.error("🔄 [Gemini Map] Mất kết nối mạng ở phân đoạn %d/%d: %s\n%s", s_idx + 1, total_segments, conn_err, traceback.format_exc())
             raise conn_err
         except Exception as seg_err:
-            logger.warning("⚠️ Lỗi biên soạn phân đoạn %d: %s. Dùng trích đoạn lời thoại...", s_idx + 1, seg_err)
-            narrative_sections.append(segment_content)
+            logger.error(
+                "⚠️ [Gemini Map] Lỗi biên soạn phân đoạn %d/%d: %s\n%s",
+                s_idx + 1,
+                total_segments,
+                seg_err,
+                traceback.format_exc(),
+            )
+            narrative_sections.append(_extractive_chunk_summary(segment_content, max_sentences=8))
 
     # 3. REDUCE STEP: Lắp ghép Phần II không mất mát
     section_2_text = "\n\n".join(narrative_sections)
@@ -1269,7 +1975,8 @@ Yêu cầu biên soạn tường thuật chi tiết (Human Secretary Narrative S
         template_system_prompt = (
             "BẮT BUỘC viết biên bản tuân thủ CHÍNH XÁC 100% hệ thống đề mục (I, II, III...), "
             "cách kẻ bảng và văn phong của BIỂU MẪU MẪU sau đây. "
-            "Trích xuất thông tin từ Bản gỡ băng để điền vào biểu mẫu này.\n\n"
+            "Trích xuất thông tin có thật từ Bản gỡ băng để điền vào biểu mẫu này.\n\n"
+            f"{_STRICT_GROUNDING_RULES}\n\n"
             f"=== BIỂU MẪU MẪU ===\n{template_text.strip()}\n=== HẾT BIỂU MẪU MẪU ==="
         )
         template_user_prompt = f"""Dưới đây là toàn bộ diễn biến thảo luận chi tiết từ Bản gỡ băng cuộc họp:
@@ -1297,6 +2004,7 @@ Trả về DUY NHẤT một JSON Object hợp lệ theo mẫu:
             response_mime_type="application/json",
             api_key=_GEMINI_API_KEY,
             models_override=GEMINI_TEXT_MODELS,
+            meeting_id=meeting_id,
         )
         final_minutes = ""
         tasks_list: list[dict[str, Any]] = []
@@ -1330,26 +2038,35 @@ Trả về DUY NHẤT một JSON Object hợp lệ theo mẫu:
         }
 
     # 4. TARGETED PASS: Tạo Phần I, Phần III và Trích xuất Tasks JSON
+    synthesis_system = (
+        "Bạn là Thư ký trưởng tổng hợp biên bản cuộc họp chuẩn Nghị định 30/2020/NĐ-CP.\n"
+        f"{_STRICT_GROUNDING_RULES}"
+    )
     synthesis_prompt = f"""Dưới đây là toàn bộ diễn biến thảo luận chi tiết của cuộc họp:
 ---
-{section_2_text[:14000]}
+{section_2_text[:16000]}
 ---{notes_block}
 
-Dựa trên toàn bộ diễn biến trên, hãy đóng vai Thư ký trưởng để:
-1. Soạn thảo PHẦN I: THÔNG TIN CHUNG & BỐI CẢNH ĐIỀU HÀNH (Thời gian, địa điểm, thành phần tham dự, chủ tọa điều hành, thư ký, mục tiêu và bối cảnh thực tiễn của cuộc họp).
-2. Soạn thảo PHẦN III: KẾT LUẬN & GIAO NHIỆM VỤ TRỌNG TÂM (Tổng hợp các nội dung đã được hội nghị thống nhất thông qua và kết luận chỉ đạo cốt lõi).
-3. Trích xuất danh sách công việc (Action Items) cụ thể từ cuộc họp thành mảng JSON gồm 6 đến 12 nhiệm vụ, mỗi nhiệm vụ gồm tiêu đề cụ thể, đơn vị/người phụ trách, thời hạn và độ ưu tiên.
+Dựa TRỰC TIẾP trên diễn biến trên (tuyệt đối không bịa thêm dữ kiện bên ngoài), hãy:
+1. Soạn thảo PHẦN I: THÔNG TIN CHUNG theo đúng 5 dòng chuẩn:
+   - Thời gian: (chỉ điền nếu có trong lời thoại/ghi chú, nếu không có ghi đúng '{NOT_MENTIONED_TEXT}')
+   - Địa điểm: (chỉ điền nếu có trong lời thoại/ghi chú, nếu không có ghi đúng '{NOT_MENTIONED_TEXT}')
+   - Chủ trì: (chỉ điền tên/chức danh có trong lời thoại/ghi chú, nếu không có ghi đúng '{NOT_MENTIONED_TEXT}')
+   - Thư ký: (chỉ điền nếu có trong lời thoại/ghi chú, nếu không có ghi đúng '{NOT_MENTIONED_TEXT}')
+   - Thành phần tham dự: (chỉ liệt kê các đại biểu/cơ quan có trong lời thoại/ghi chú, nếu không có ghi đúng '{NOT_MENTIONED_TEXT}')
+2. Soạn thảo PHẦN III: KẾT LUẬN VÀ PHÂN CÔNG NHIỆM VỤ (tổng hợp các kết luận, nghị quyết, chỉ đạo có thật trong cuộc họp).
+3. Trích xuất danh sách công việc (Action Items) có thật từ cuộc họp thành mảng JSON gồm 4 đến 12 nhiệm vụ, mỗi nhiệm vụ ghi rõ tên công việc, đơn vị/người phụ trách (hoặc '{NOT_MENTIONED_TEXT}' nếu không nêu), thời hạn (nếu có) và độ ưu tiên.
 
 Trả về DUY NHẤT một JSON Object hợp lệ theo mẫu:
 {{
-  "section_1": "I. THÔNG TIN CHUNG & BỐI CẢNH ĐIỀU HÀNH\\n- Thời gian, địa điểm, thành phần tham dự...\\n- Mục tiêu, yêu cầu...",
-  "section_3": "III. KẾT LUẬN & GIAO NHIỆM VỤ TRỌNG TÂM\\n- Các nội dung thống nhất...\\n- Chỉ đạo trọng tâm...",
+  "section_1": "I. THÔNG TIN CHUNG\\n- Thời gian: ...\\n- Địa điểm: ...\\n- Chủ trì: ...\\n- Thư ký: ...\\n- Thành phần tham dự: ...",
+  "section_3": "III. KẾT LUẬN VÀ PHÂN CÔNG NHIỆM VỤ\\n- ...",
   "tasks": [
     {{
       "title": "Tên công việc hoặc chỉ đạo cụ thể",
       "description": "Yêu cầu chi tiết",
       "assignee": "Cơ quan, đơn vị hoặc người chịu trách nhiệm",
-      "deadline": "Thời hạn hoặc kế hoạch hoàn thành",
+      "deadline": "Thời hạn hoặc {NOT_MENTIONED_TEXT}",
       "priority": "High"
     }}
   ]
@@ -1357,13 +2074,22 @@ Trả về DUY NHẤT một JSON Object hợp lệ theo mẫu:
 
     gemini_synth_raw = await _call_gemini_generate_content(
         parts=[{"text": synthesis_prompt}],
+        system_instruction=synthesis_system,
         response_mime_type="application/json",
         api_key=_GEMINI_API_KEY,
         models_override=GEMINI_TEXT_MODELS,
+        meeting_id=meeting_id,
     )
 
-    section_1_text = "I. THÔNG TIN CHUNG & BỐI CẢNH ĐIỀU HÀNH\n- Căn cứ chương trình và diễn biến làm việc thực tế của cuộc họp."
-    section_3_text = "III. KẾT LUẬN & GIAO NHIỆM VỤ TRỌNG TÂM\n- Các đại biểu thống nhất cao với các nội dung chỉ đạo đã nêu trong cuộc họp."
+    section_1_text = (
+        "I. THÔNG TIN CHUNG\n"
+        f"- Thời gian: {NOT_MENTIONED_TEXT}\n"
+        f"- Địa điểm: {NOT_MENTIONED_TEXT}\n"
+        f"- Chủ trì: {NOT_MENTIONED_TEXT}\n"
+        f"- Thư ký: {NOT_MENTIONED_TEXT}\n"
+        f"- Thành phần tham dự: {NOT_MENTIONED_TEXT}"
+    )
+    section_3_text = ""
     tasks_list: list[dict[str, Any]] = []
 
     try:
@@ -1380,26 +2106,36 @@ Trả về DUY NHẤT một JSON Object hợp lệ theo mẫu:
                     tasks_list.append({
                         "title": str(item.get("title")).strip(),
                         "description": item.get("description") or str(item.get("title")).strip(),
-                        "assignee_name": item.get("assignee") or item.get("assignee_name") or "Đơn vị phụ trách",
-                        "due_date": item.get("deadline") or item.get("due_date") or "Theo kế hoạch",
+                        "assignee_name": item.get("assignee") or item.get("assignee_name") or NOT_MENTIONED_TEXT,
+                        "due_date": item.get("deadline") or item.get("due_date") or NOT_MENTIONED_TEXT,
                         "priority": item.get("priority", "Medium"),
                     })
     except Exception as parse_err:
-        logger.warning("⚠️ Lỗi parse JSON tổng hợp: %s. Thử parse regex...", parse_err)
+        logger.error("⚠️ Lỗi parse JSON tổng hợp: %s\nRaw output: %s\n%s", parse_err, gemini_synth_raw[:500], traceback.format_exc())
         tasks_list = _parse_tasks_json(gemini_synth_raw)
 
-    # Lắp ghép biên bản hoàn chỉnh 3 phần chuẩn Nghị định 30
-    final_minutes = f"{section_1_text}\n\nII. DIỄN BIẾN THẢO LUẬN CHI TIẾT\n\n{section_2_text}\n\n{section_3_text}"
+    if not section_3_text:
+        conclusion_bullets = _extract_conclusion_sentences(transcript_text)
+        section_3_text = "III. KẾT LUẬN VÀ PHÂN CÔNG NHIỆM VỤ\n" + (
+            "\n".join(f"- {c}" for c in conclusion_bullets) if conclusion_bullets else f"- {NOT_MENTIONED_TEXT}"
+        )
 
-    # Đảm bảo số lượng tasks tối thiểu
+    # Đảm bảo không lồng tiêu đề La Mã kép khi lắp ghép 3 phần
+    if not re.match(r"^I\.\s+", section_1_text, re.IGNORECASE):
+        section_1_text = f"I. THÔNG TIN CHUNG\n{section_1_text}"
+    if not re.match(r"^III\.\s+", section_3_text, re.IGNORECASE):
+        section_3_text = f"III. KẾT LUẬN VÀ PHÂN CÔNG NHIỆM VỤ\n{section_3_text}"
+
+    # Lắp ghép biên bản hoàn chỉnh 3 phần chuẩn Nghị định 30 & chạy khử trùng lặp bắt buộc
+    raw_final_minutes = f"{section_1_text}\n\nII. NỘI DUNG DIỄN BIẾN CUỘC HỌP\n\n{section_2_text}\n\n{section_3_text}"
+    final_minutes = _deduplicate_minutes_lines(raw_final_minutes)
+
+    # Làm sạch & đảm bảo số lượng tasks tối thiểu
+    tasks_list = _sanitize_and_filter_tasks(tasks_list, transcript_text)
     if len(tasks_list) < 4:
         logger.info("🔍 Bổ sung thêm nhiệm vụ từ Rule-based Extractor...")
         rule_tasks = _rule_based_task_extractor(transcript_text)
-        existing_titles = {t["title"].strip().lower() for t in tasks_list}
-        for rt in rule_tasks:
-            if rt["title"].strip().lower() not in existing_titles:
-                tasks_list.append(rt)
-                existing_titles.add(rt["title"].strip().lower())
+        tasks_list = _sanitize_and_filter_tasks(tasks_list + rule_tasks, transcript_text)
 
     elapsed = time.perf_counter() - start_time
     logger.info("✅ [Fabric Narrative Engine] Biên bản hoàn tất: %d ký tự | Tasks: %d trong %.2fs", len(final_minutes), len(tasks_list), elapsed)
@@ -1422,7 +2158,12 @@ _is_cpu_fallback = False
 
 
 def _get_whisper_model(force_cpu: bool = False, model_size_override: str | None = None) -> Any:
-    """Tải WhisperModel với chiến lược Zero-Crash & Graceful Degradation."""
+    """
+    Tải WhisperModel với chiến lược Zero-Crash, Offline-First & Graceful Degradation:
+    - Ưu tiên nạp trực tiếp từ bộ nhớ đệm trên đĩa (local_files_only=True) để tuyệt đối không gửi HTTP
+      request ra HuggingFace khi mất mạng.
+    - Chỉ cho phép tải trực tuyến (local_files_only=False) nếu chưa có cache và máy đang có Internet.
+    """
     global _whisper_model_instance, _current_loaded_model_size, _is_cpu_fallback
 
     if _whisper_model_instance is not None:
@@ -1435,48 +2176,74 @@ def _get_whisper_model(force_cpu: bool = False, model_size_override: str | None 
         logger.warning("⚠️ faster-whisper chưa được cài đặt (Môi trường Cloud). Tự động dùng Google Gemini API.")
         raise RuntimeError("faster-whisper is not installed in cloud lightweight mode.")
 
+    is_offline = not check_internet_available(timeout_sec=1.2)
+    # Luôn thử local_files_only=True trước; chỉ thử tải mạng nếu đang online
+    local_only_modes = [True] if is_offline else [True, False]
     model_candidates = [model_size_override] if model_size_override else [WHISPER_MODEL_PRIMARY, WHISPER_MODEL_FALLBACK]
 
     if not force_cpu and not _is_cpu_fallback:
         for model_size in model_candidates:
-            try:
-                logger.info("🎙️ [Whisper] Đang tải model='%s' trên CUDA (compute_type='%s')...", model_size, WHISPER_COMPUTE_TYPE_GPU)
-                model = WhisperModel(
-                    model_size_or_path=model_size,
-                    device="cuda",
-                    compute_type=WHISPER_COMPUTE_TYPE_GPU,
-                    cpu_threads=2,
-                    num_workers=1,
-                )
-                logger.info("✅ [Whisper] Model '%s' đã tải thành công trên CUDA (GPU).", model_size)
-                _whisper_model_instance = model
-                _current_loaded_model_size = model_size
-                _is_cpu_fallback = False
-                return model
-            except Exception as cuda_exc:
-                logger.warning("⚠️ [Whisper] Không tải được '%s' trên CUDA: %s. Thử model tiếp theo...", model_size, cuda_exc)
+            for local_only in local_only_modes:
+                try:
+                    logger.info(
+                        "🎙️ [Whisper] Đang tải model='%s' trên CUDA (compute_type='%s', local_files_only=%s)...",
+                        model_size,
+                        WHISPER_COMPUTE_TYPE_GPU,
+                        local_only,
+                    )
+                    model = WhisperModel(
+                        model_size_or_path=model_size,
+                        device="cuda",
+                        compute_type=WHISPER_COMPUTE_TYPE_GPU,
+                        cpu_threads=2,
+                        num_workers=1,
+                        local_files_only=local_only,
+                    )
+                    logger.info("✅ [Whisper] Model '%s' đã tải thành công trên CUDA (GPU, local_only=%s).", model_size, local_only)
+                    _whisper_model_instance = model
+                    _current_loaded_model_size = model_size
+                    _is_cpu_fallback = False
+                    return model
+                except Exception as cuda_exc:
+                    logger.warning(
+                        "⚠️ [Whisper] Không tải được '%s' trên CUDA (local_only=%s): %s",
+                        model_size,
+                        local_only,
+                        cuda_exc,
+                    )
 
         logger.warning("⚠️ Không thể tải Whisper trên GPU CUDA. Chuyển sang CPU...")
         _is_cpu_fallback = True
 
     cpu_candidates = [model_size_override] if model_size_override else [WHISPER_MODEL_PRIMARY, WHISPER_MODEL_FALLBACK]
     for model_size in cpu_candidates:
-        try:
-            logger.info("🎙️ [Whisper] Đang tải model='%s' trên CPU (compute_type='int8', cpu_threads=6)...", model_size)
-            model = WhisperModel(
-                model_size_or_path=model_size,
-                device="cpu",
-                compute_type="int8",
-                cpu_threads=6,
-                num_workers=1,
-            )
-            logger.info("✅ [Whisper] Model '%s' đã tải thành công trên CPU.", model_size)
-            _whisper_model_instance = model
-            _current_loaded_model_size = model_size
-            _is_cpu_fallback = True
-            return model
-        except Exception as cpu_exc:
-            logger.warning("⚠️ [Whisper] Không tải được '%s' trên CPU: %s", model_size, cpu_exc)
+        for local_only in local_only_modes:
+            try:
+                logger.info(
+                    "🎙️ [Whisper] Đang tải model='%s' trên CPU (compute_type='int8', cpu_threads=6, local_files_only=%s)...",
+                    model_size,
+                    local_only,
+                )
+                model = WhisperModel(
+                    model_size_or_path=model_size,
+                    device="cpu",
+                    compute_type="int8",
+                    cpu_threads=6,
+                    num_workers=1,
+                    local_files_only=local_only,
+                )
+                logger.info("✅ [Whisper] Model '%s' đã tải thành công trên CPU (local_only=%s).", model_size, local_only)
+                _whisper_model_instance = model
+                _current_loaded_model_size = model_size
+                _is_cpu_fallback = True
+                return model
+            except Exception as cpu_exc:
+                logger.warning(
+                    "⚠️ [Whisper] Không tải được '%s' trên CPU (local_only=%s): %s",
+                    model_size,
+                    local_only,
+                    cpu_exc,
+                )
 
     raise RuntimeError("Không thể khởi tạo bất kỳ Whisper model nào trên hệ thống.")
 
@@ -1507,16 +2274,14 @@ def _run_transcription(file_path: str, meeting_id: int = 0) -> dict[str, Any]:
             if attempt == 1:
                 model = _get_whisper_model(force_cpu=False)
                 use_beam = 5
-                use_vad = True
-                vad_params = dict(min_silence_duration_ms=500, speech_pad_ms=400)
+                vad_configs = [(True, _GENTLE_VAD_PARAMS), (False, None)]
             else:
                 logger.warning("🛡️ [Whisper Fallback] Kích hoạt chế độ bóc băng an toàn trên CPU...")
                 _whisper_model_instance = None
                 gc.collect()
                 model = _get_whisper_model(force_cpu=True, model_size_override=WHISPER_MODEL_FALLBACK)
                 use_beam = 2
-                use_vad = False
-                vad_params = None
+                vad_configs = [(False, None)]
 
             device_label = "GPU" if not _is_cpu_fallback else "CPU"
             if meeting_id > 0:
@@ -1525,57 +2290,67 @@ def _run_transcription(file_path: str, meeting_id: int = 0) -> dict[str, Any]:
                     current_step_detail=f"Đang bóc băng bằng Local Whisper ({_current_loaded_model_size} int8 - {device_label})...",
                 )
 
-            segments_gen, info = model.transcribe(
-                audio=file_path,
-                language=WHISPER_LANGUAGE,
-                beam_size=use_beam,
-                best_of=use_beam,
-                temperature=0.0,
-                condition_on_previous_text=False,
-                vad_filter=use_vad,
-                vad_parameters=vad_params,
-                initial_prompt=WHISPER_INITIAL_PROMPT,
-                word_timestamps=False,
-            )
+            for use_vad, vad_params in vad_configs:
+                segments_gen, info = model.transcribe(
+                    audio=file_path,
+                    language=WHISPER_LANGUAGE,
+                    beam_size=use_beam,
+                    best_of=use_beam,
+                    temperature=0.0,
+                    condition_on_previous_text=False,
+                    vad_filter=use_vad,
+                    vad_parameters=vad_params,
+                    initial_prompt=WHISPER_INITIAL_PROMPT,
+                    word_timestamps=False,
+                )
 
-            audio_duration = info.duration or 1.0
-            detected_lang = info.language
+                audio_duration = info.duration or 1.0
+                detected_lang = info.language
 
-            segments.clear()
-            cleaned_text_parts.clear()
-            partial_transcript_parts.clear()
+                segments.clear()
+                cleaned_text_parts.clear()
+                partial_transcript_parts.clear()
 
-            for seg in segments_gen:
-                raw_seg_text = seg.text.strip()
-                if not raw_seg_text:
-                    continue
+                for seg in segments_gen:
+                    raw_seg_text = seg.text.strip()
+                    if not raw_seg_text:
+                        continue
 
-                cleaned_seg_text = clean_vietnamese_transcript(raw_seg_text)
-                if not cleaned_seg_text:
-                    continue
+                    cleaned_seg_text = clean_vietnamese_transcript(raw_seg_text)
+                    if not cleaned_seg_text:
+                        continue
 
-                segments.append({
-                    "start": round(seg.start, 2),
-                    "end": round(seg.end, 2),
-                    "text": cleaned_seg_text,
-                })
-                cleaned_text_parts.append(cleaned_seg_text)
+                    segments.append({
+                        "start": round(seg.start, 2),
+                        "end": round(seg.end, 2),
+                        "text": cleaned_seg_text,
+                    })
+                    cleaned_text_parts.append(cleaned_seg_text)
 
-                mm = int(seg.start // 60)
-                ss = int(seg.start % 60)
-                timestamped_line = f"[{mm:02d}:{ss:02d}] {cleaned_seg_text}"
-                partial_transcript_parts.append(timestamped_line)
+                    mm = int(seg.start // 60)
+                    ss = int(seg.start % 60)
+                    timestamped_line = f"[{mm:02d}:{ss:02d}] {cleaned_seg_text}"
+                    partial_transcript_parts.append(timestamped_line)
 
-                if meeting_id > 0:
-                    whisper_progress = min(int((seg.end / audio_duration) * 50) + 10, 60)
-                    processed_min = int(seg.end // 60)
-                    total_min = int(audio_duration // 60)
-                    update_progress(
-                        meeting_id,
-                        progress_percent=whisper_progress,
-                        current_step_detail=f"Đang bóc băng: {processed_min}p/{total_min}p ({device_label})",
-                        partial_transcript="\n".join(partial_transcript_parts[-30:]),
-                    )
+                    if meeting_id > 0:
+                        whisper_progress = min(int((seg.end / audio_duration) * 50) + 10, 60)
+                        processed_min = int(seg.end // 60)
+                        total_min = int(audio_duration // 60)
+                        update_progress(
+                            meeting_id,
+                            progress_percent=whisper_progress,
+                            current_step_detail=f"Đang bóc băng: {processed_min}p/{total_min}p ({device_label})",
+                            partial_transcript="\n".join(partial_transcript_parts[-30:]),
+                        )
+
+                extracted_len = len(_strip_timestamps_for_length_check("\n".join(partial_transcript_parts)))
+                if extracted_len >= MIN_VALID_TRANSCRIPT_CHARS or not use_vad:
+                    break
+                logger.warning(
+                    "⚠️ [Whisper Local] Silero VAD chỉ thu được %d ký tự (nghi có nhạc mở đầu/Quốc ca hoặc khoảng lặng dài). "
+                    "Chạy lại với vad_filter=False để không bỏ sót lời thoại...",
+                    extracted_len,
+                )
 
             break
 
@@ -1639,7 +2414,11 @@ async def transcribe_audio(file_path: str, meeting_id: int = 0) -> dict[str, Any
                 return gemini_res
             logger.warning("⚠️ Gemini trả về transcript rỗng, chuyển sang Local Whisper...")
         except Exception as gemini_err:
-            logger.warning("No WiFi detected. Falling back to Local Whisper & Ollama (%s)", gemini_err)
+            logger.error(
+                "❌ [Hybrid AI STT] Gemini STT thất bại (%s). Chuyển sang Local Whisper.\n%s",
+                gemini_err,
+                traceback.format_exc(),
+            )
             if meeting_id > 0:
                 update_progress(meeting_id, engine_used="local")
 
@@ -1655,11 +2434,12 @@ async def transcribe_audio(file_path: str, meeting_id: int = 0) -> dict[str, Any
         meeting_id,
     )
 
-    if not result.get("text", "").strip():
-        logger.warning("⚠️ Transcript rỗng cho file: %s.", file_path)
+    cleaned_len = len(_strip_timestamps_for_length_check(result.get("text", "")))
+    if cleaned_len < MIN_VALID_TRANSCRIPT_CHARS:
+        logger.error("❌ Transcript rỗng hoặc quá ngắn (%d ký tự) cho file: %s.", cleaned_len, file_path)
         raise ValueError(
-            "Không phát hiện được giọng nói rõ ràng trong file audio. "
-            "Vui lòng kiểm tra chất lượng ghi âm."
+            f"Không phát hiện đủ nội dung giọng nói trong tệp âm thanh (chỉ nhận diện được {cleaned_len} ký tự, "
+            f"tối thiểu cần {MIN_VALID_TRANSCRIPT_CHARS} ký tự). Vui lòng kiểm tra lại chất lượng tệp ghi âm."
         )
 
     await _persist_partial_transcript_safe(meeting_id, result["text"])
@@ -1711,10 +2491,10 @@ def _chunk_transcript(
 def _call_ollama_raw(
     system_prompt: str,
     user_content: str,
-    num_predict: int = 2048,
-    temperature: float = 0.1,
+    num_predict: int = 600,
+    temperature: float = 0.2,
 ) -> str:
-    """Gọi Ollama chat API Plain Text với num_ctx=4096."""
+    """Gọi Ollama chat API Plain Text với chống lặp token (repeat_penalty=1.25, repeat_last_n=128)."""
     if ollama is None:
         raise RuntimeError("Ollama không khả dụng trong môi trường Cloud.")
     response = ollama.chat(
@@ -1726,6 +2506,8 @@ def _call_ollama_raw(
         options={
             "temperature": temperature,
             "top_p": 0.9,
+            "repeat_penalty": 1.25,
+            "repeat_last_n": 128,
             "num_predict": num_predict,
             "num_ctx": 4096,
         },
@@ -1736,10 +2518,10 @@ def _call_ollama_raw(
 def _call_ollama_json(
     system_prompt: str,
     user_content: str,
-    num_predict: int = 2048,
-    temperature: float = 0.1,
+    num_predict: int = 1200,
+    temperature: float = 0.2,
 ) -> str:
-    """Gọi Ollama chat API JSON với num_ctx=4096."""
+    """Gọi Ollama chat API JSON với chống lặp token (repeat_penalty=1.25, repeat_last_n=128)."""
     if ollama is None:
         raise RuntimeError("Ollama không khả dụng trong môi trường Cloud.")
     response = ollama.chat(
@@ -1751,6 +2533,8 @@ def _call_ollama_json(
         options={
             "temperature": temperature,
             "top_p": 0.9,
+            "repeat_penalty": 1.25,
+            "repeat_last_n": 128,
             "num_predict": num_predict,
             "num_ctx": 4096,
         },
@@ -1763,75 +2547,610 @@ _ACTION_KEYWORDS = [
     "đề nghị", "yêu cầu", "khẳng định", "thống nhất", "triển khai",
     "hoàn thành", "mục tiêu", "giao", "chỉ đạo", "phối hợp",
     "nhiệm vụ", "kết luận", "cần nỗ lực", "tập trung", "chủ trì",
-    "quyết tâm", "chú trọng", "thực hiện", "đôn đốc",
+    "quyết tâm", "chú trọng", "thực hiện", "đôn đốc", "kiến nghị",
+    "thông qua", "trình bày", "thẩm tra", "dự thảo", "nghị quyết",
 ]
 
+_ENTITY_TITLE_PATTERNS = [
+    "tổng bí thư", "chủ tịch", "phó chủ tịch", "thủ tướng", "phó thủ tướng",
+    "bộ trưởng", "chủ nhiệm", "tổng kiểm toán", "viện trưởng", "chánh án",
+    "đại biểu", "đồng chí", "ủy ban", "quốc hội", "chính phủ", "tờ trình",
+    "luật ", "nghị quyết", "nghị định", "dự án luật", "dự thảo",
+]
 
-def _extractive_chunk_summary(chunk_text: str, max_sentences: int = 4) -> str:
-    """Thuật toán trích xuất câu quan trọng (Extractive Summarization)."""
-    raw_sentences = re.split(r"(?<=[.!?])\s+", chunk_text)
-    sentences = [s.strip() for s in raw_sentences if len(s.strip()) > 25]
+_VIETNAMESE_STOPWORDS = {
+    "và", "của", "các", "là", "có", "trong", "được", "cho", "về", "với",
+    "một", "những", "này", "đã", "đang", "sẽ", "để", "khi", "theo", "tại",
+    "từ", "đến", "như", "trên", "cũng", "nhưng", "hoặc", "không", "rằng",
+    "thì", "mà", "nên", "vì", "do", "bởi", "còn", "rất", "nhiều", "hơn",
+    "người", "việc", "chúng", "ta", "tôi", "ông", "bà", "xin", "kính", "thưa",
+}
 
+
+def _clean_sentence_for_extractive(s: str) -> str:
+    """Làm sạch mốc thời gian ở đầu câu khi trích xuất văn bản thực tế từ raw_transcript."""
+    cleaned = re.sub(r"^\s*\[\d{1,2}:\d{2}(?::\d{2})?\]\s*", "", s).strip()
+    cleaned = re.sub(r"\s*\[\d{1,2}:\d{2}(?::\d{2})?\]\s*", " ", cleaned)
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
+
+
+def _split_real_sentences(text: str) -> list[str]:
+    """Tách các câu có thật từ raw_transcript, chuẩn hóa đồng âm và bỏ qua lời Quốc ca / lễ tân chào hỏi."""
+    if not text or not text.strip():
+        return []
+    cleaned_full = clean_vietnamese_transcript(text)
+    raw_lines = [line.strip() for line in cleaned_full.split("\n") if line.strip()]
+    sentences: list[str] = []
+    for line in raw_lines:
+        clean_line = _clean_sentence_for_extractive(line)
+        if not clean_line:
+            continue
+        # Bỏ qua lời Quốc ca nếu lỡ lọt vào bản gỡ băng
+        if any(anthem in clean_line.lower() for anthem in ["đoàn quân việt nam đi", "cờ in máu chiến thắng", "súng ngoài xa chen khúc quân hành"]):
+            continue
+        parts = re.split(r"(?<=[.!?])\s+", clean_line)
+        for p in parts:
+            p_clean = p.strip()
+            if len(p_clean) < 20:
+                continue
+            if _is_protocol_or_greeting_line(p_clean):
+                continue
+            sentences.append(p_clean)
+    return sentences
+
+
+def _score_sentences_extractive(sentences: list[str]) -> list[tuple[float, int, str]]:
+    """
+    Chấm điểm câu thuần Extractive dựa 100% trên dữ liệu thật của raw_transcript:
+      - Tần suất từ khóa (TF) trong chính cuộc họp
+      - Sự xuất hiện của số liệu (%, số điều/luật, số văn bản, năm)
+      - Chức danh, cơ quan, tên dự án luật / tờ trình
+      - Động từ kết luận, chỉ đạo, kiến nghị
+    """
     if not sentences:
-        return "- Nội dung phần này thảo luận chi tiết các vấn đề trọng tâm và định hướng kế hoạch triển khai."
+        return []
 
-    scored_sentences: list[tuple[int, str]] = []
+    word_freq: Counter[str] = Counter()
     for s in sentences:
+        tokens = re.findall(r"[a-zà-ỹ0-9]{2,}", s.lower())
+        for tok in tokens:
+            if tok not in _VIETNAMESE_STOPWORDS and not tok.isdigit():
+                word_freq[tok] += 1
+
+    max_freq = max(word_freq.values(), default=1)
+    scored: list[tuple[float, int, str]] = []
+    for idx, s in enumerate(sentences):
         s_lower = s.lower()
-        score = sum(2 for kw in _ACTION_KEYWORDS if kw in s_lower)
-        if 40 <= len(s) <= 180:
-            score += 1
-        scored_sentences.append((score, s))
+        tokens = re.findall(r"[a-zà-ỹ0-9]{2,}", s_lower)
+        tf_score = sum(word_freq[t] / max_freq for t in tokens if t in word_freq) / max(len(tokens), 1) * 6.0
+        action_score = sum(2.5 for kw in _ACTION_KEYWORDS if kw in s_lower)
+        entity_score = sum(2.0 for pat in _ENTITY_TITLE_PATTERNS if pat in s_lower)
+        number_score = 3.0 if re.search(r"\b\d+(?:[.,]\d+)?\s*(?:%|điều|khoản|luật|nghị quyết|ngày|tháng|năm|tỷ|triệu|đại biểu|ngành)\b", s_lower) else (1.5 if re.search(r"\b\d{2,}\b", s) else 0.0)
+        proper_noun_score = min(len(re.findall(r"(?<!^)\b[A-ZÀ-Ỹ][a-zà-ỹ]+\s+[A-ZÀ-Ỹ][a-zà-ỹ]+", s)) * 1.2, 4.0)
+        length_bonus = 1.0 if 45 <= len(s) <= 280 else 0.0
+        total = tf_score + action_score + entity_score + number_score + proper_noun_score + length_bonus
+        scored.append((total, idx, s))
 
-    scored_sentences.sort(key=lambda x: x[0], reverse=True)
-    top_sentences = [item[1] for item in scored_sentences[:max_sentences]]
-    if not top_sentences:
-        top_sentences = sentences[:max_sentences]
+    return scored
 
-    bullet_points = [f"- {s}" for s in top_sentences]
+
+def _extractive_chunk_summary(chunk_text: str, max_sentences: int = 5) -> str:
+    """
+    Thuật toán trích xuất câu quan trọng thuần Extractive (Zero-Hallucination).
+    CHỈ trích xuất câu có thật từ raw_transcript; TUYỆT ĐỐI không trả về câu mẫu viết cứng.
+    """
+    sentences = _split_real_sentences(chunk_text)
+    if not sentences:
+        raw_clean = _clean_sentence_for_extractive(chunk_text)
+        return f"- {raw_clean}" if raw_clean else ""
+
+    scored = _score_sentences_extractive(sentences)
+    scored.sort(key=lambda x: x[0], reverse=True)
+    # Giữ nguyên thứ tự thời gian gốc của các câu được chọn để văn bản mạch lạc
+    selected = sorted(scored[:max_sentences], key=lambda x: x[1])
+    seen: set[str] = set()
+    bullet_points: list[str] = []
+    for _, _, sent in selected:
+        key = sent[:60].lower()
+        if key not in seen:
+            seen.add(key)
+            bullet_points.append(f"- {sent}")
     return "\n".join(bullet_points)
 
 
+def _extract_conclusion_sentences(full_transcript: str, max_items: int = 8) -> list[str]:
+    """Trích xuất các câu kết luận / kiến nghị / chỉ đạo có thật từ raw_transcript."""
+    sentences = _split_real_sentences(full_transcript)
+    conclusion_kws = [
+        "kết luận", "chỉ đạo", "yêu cầu", "thống nhất", "giao ", "đề nghị",
+        "kiến nghị", "thông qua", "quyết định", "biểu quyết", "tán thành",
+    ]
+    candidates = [s for s in sentences if any(kw in s.lower() for kw in conclusion_kws)]
+    if not candidates:
+        return []
+    scored = _score_sentences_extractive(candidates)
+    scored.sort(key=lambda x: x[0], reverse=True)
+    selected = sorted(scored[:max_items], key=lambda x: x[1])
+    seen: set[str] = set()
+    out: list[str] = []
+    for _, _, s in selected:
+        key = s[:60].lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(s)
+    return out
+
+
+def _dedup_short_phrases(items: list[str], threshold: float = 0.72) -> list[str]:
+    """Khử trùng lặp tên/chức danh gần giống nhau (vd: biến thể viết hoa/dài ngắn của cùng một chức danh)."""
+    kept: list[str] = []
+    kept_norms: list[str] = []
+    for raw in items:
+        item = re.sub(r"\s+", " ", raw).strip(" ,.:;-")
+        if len(item) < 5:
+            continue
+        norm = _normalize_line_for_dedup(item)
+        if not norm:
+            continue
+        duplicate_idx = -1
+        for idx, prev_norm in enumerate(kept_norms):
+            if norm == prev_norm or norm in prev_norm or prev_norm in norm:
+                duplicate_idx = idx
+                break
+            if difflib.SequenceMatcher(None, norm, prev_norm).ratio() >= threshold:
+                duplicate_idx = idx
+                break
+        if duplicate_idx >= 0:
+            # Giữ bản đầy đủ hơn nếu bản mới chi tiết hơn (không vượt quá 70 ký tự)
+            if len(item) > len(kept[duplicate_idx]) and len(item) <= 70:
+                kept[duplicate_idx] = item
+                kept_norms[duplicate_idx] = norm
+            continue
+        kept.append(item)
+        kept_norms.append(norm)
+    return kept
+
+
+def _extract_metadata_from_transcript(full_transcript: str, secretary_notes: str | None = None) -> dict[str, str]:
+    """
+    Trích xuất thông tin chung (Thời gian, Địa điểm, Chủ trì, Thư ký, Thành phần) CHỈ từ dữ liệu thật.
+    Chạy SAU khi đã chuẩn hóa đồng âm tiếng Việt và khử trùng lặp tên/chức danh ở Chủ trì & Thành phần.
+    """
+    combined = clean_vietnamese_transcript(f"{secretary_notes or ''}\n{full_transcript[:8000]}")
+    clean = _clean_sentence_for_extractive(combined)
+
+    # 1. Thời gian họp (chỉ trích ngày/tháng/năm hoặc sáng/chiều nêu rõ trong băng)
+    time_match = re.search(
+        r"((?:sáng|chiều|tối|hôm nay,?\s*)?ngày\s+\d{1,2}\s+tháng\s+\d{1,2}(?:\s+năm\s+\d{4})?|\d{1,2}/\d{1,2}/\d{4})",
+        clean,
+        re.IGNORECASE,
+    )
+    time_val = time_match.group(1).strip() if time_match else NOT_MENTIONED_TEXT
+
+    # 2. Địa điểm họp (chỉ trích khi có địa danh/hội trường/nhà họp nêu trong băng)
+    loc_match = re.search(
+        r"((?:Hội trường|Nhà Quốc hội|Trụ sở|Phòng họp|Trung tâm Hội nghị|Hội nghị tại)\s+[A-ZÀ-Ỹa-zà-ỹ0-9,\s-]{3,70}?)(?=[.;,\n]|$)",
+        clean,
+    )
+    loc_val = loc_match.group(1).strip(" ,.") if loc_match else NOT_MENTIONED_TEXT
+
+    # 3. Chủ trì / Điều hành (cắt gọn trước động từ / cụm cơ quan và khử trùng lặp chức danh/tên)
+    chair_raw = re.findall(
+        r"(?:Chủ tịch Quốc hội|Phó Chủ tịch(?:\s+Thường trực)?\s+Quốc hội|Tổng Bí thư|Thủ tướng(?:\s+Chính phủ)?|Chủ tọa|Chủ trì)"
+        r"(?:\s+(?:đồng chí\s+)?(?:(?!(?:Ban|Nước|Cộng|Đảng|Quốc|Ủy|Hội|Bộ)\b)[A-ZÀ-Ỹ][a-zà-ỹ]+\s*){1,4})?",
+        clean,
+    )
+    chair_cleaned: list[str] = []
+    for cm in chair_raw:
+        # Cắt bỏ cụm động từ đi sau nếu bị dính
+        c = re.split(r"\b(?:đã|đang|sẽ|cùng|phát biểu|tham dự|trình bày|điều hành|khai mạc|tuyên bố|về|và|của)\b", cm, maxsplit=1, flags=re.IGNORECASE)[0]
+        c = re.sub(r"\s+", " ", c).strip(" ,.:;-")
+        if len(c) > 6:
+            chair_cleaned.append(c)
+    chair_list = _dedup_short_phrases(chair_cleaned, threshold=0.72)[:3]
+    chair_val = "; ".join(chair_list) if chair_list else NOT_MENTIONED_TEXT
+
+    # 4. Thư ký (chỉ khi có nêu tên/chức danh thư ký cụ thể)
+    sec_match = re.search(r"(?:Thư ký(?:\s+cuộc họp|\s+phiên họp|\s+kỳ họp)?|Tổng Thư ký)\s*[:\-]?\s*([A-ZÀ-Ỹ][a-zà-ỹ]+(?:\s+[A-ZÀ-Ỹ][a-zà-ỹ]+){1,4})", clean)
+    sec_val = sec_match.group(0).strip(" ,.:") if sec_match else NOT_MENTIONED_TEXT
+
+    # 5. Thành phần tham dự (trích danh xưng/cơ quan có thật và khử trùng lặp)
+    att_matches = re.findall(
+        r"(?:Kính thưa|Tham dự(?: phiên họp| kỳ họp| hội nghị| cuộc họp)?\s*(?:có|gồm)?)([^.\n]{15,220})",
+        clean,
+        re.IGNORECASE,
+    )
+    att_clauses: list[str] = []
+    for am in att_matches[:4]:
+        for part in re.split(r"[;,]+", am):
+            p = re.sub(r"^(?:các\s+)?(?:đồng\s+chí\s+)", "Các đồng chí ", part.strip(), flags=re.IGNORECASE)
+            p = p.strip(" ,.:;-")
+            if len(p) >= 8 and not re.search(r"\b(?:xin\s+chào|kính\s+chúc|cảm\s+ơn)\b", p, re.IGNORECASE):
+                att_clauses.append(p)
+    att_dedup = _dedup_short_phrases(att_clauses, threshold=0.72)[:5]
+    att_val = "; ".join(att_dedup) if att_dedup else NOT_MENTIONED_TEXT
+    if len(att_val) > 260:
+        att_val = att_val[:257].rsplit(" ", 1)[0] + "..."
+
+    return {
+        "time": time_val,
+        "location": loc_val,
+        "chair": chair_val,
+        "secretary": sec_val,
+        "attendees": att_val,
+    }
+
+
+def infer_meeting_title_if_temporary(
+    current_title: str | None,
+    minutes_text: str | None = None,
+    transcript_text: str | None = None,
+) -> str:
+    """
+    Chuẩn hóa tiêu đề cuộc họp cho trích yếu biên bản:
+      - Chạy SAU khi đã áp _VIETNAMESE_HOMOPHONE_RULES (clean_vietnamese_transcript).
+      - Ưu tiên khớp regex tên sự kiện chính theo thứ tự:
+        1. (Phiên khai mạc )?Kỳ họp ... (Quốc hội khóa [IVX0-9]+)?
+        2. (Hội nghị|Phiên họp|Cuộc họp) ... (tránh câu bắt đầu bằng 'nghị quyết Hội nghị...' hay 'trọng tâm là nghị quyết...')
+    """
+    title_clean = clean_vietnamese_transcript((current_title or "").strip())
+    temp_names = {"demo", "test", "testing", "nhap", "nháp", "temp", "tmp", "untitled", "new", "moi", "mới", "cuộc họp mới"}
+    is_temp = (not title_clean) or (title_clean.lower() in temp_names) or (len(title_clean) < 5)
+
+    def _normalize_event_title(cand: str) -> str:
+        c = re.sub(r"\s{2,}", " ", cand).strip(" ,.:;-")
+        c = re.sub(r"\bkỳ\s+họp\b", "Kỳ họp", c, flags=re.IGNORECASE)
+        c = re.sub(r"(?<!,)\s+quốc\s+hội\s+khóa\s+", ", Quốc hội khóa ", c, flags=re.IGNORECASE)
+        c = re.sub(r",\s*quốc\s+hội\s+khóa\s+", ", Quốc hội khóa ", c, flags=re.IGNORECASE)
+        if c:
+            c = c[0].upper() + c[1:]
+        return c
+
+    if is_temp:
+        source_raw = f"{transcript_text or ''}\n{minutes_text or ''}"
+        source = clean_vietnamese_transcript(source_raw[:15000])
+        skip_line_re = re.compile(
+            r"^(?:biên\s+bản\s+cuộc\s+họp|i+\.\s+|thời\s+gian\s*:|địa\s+điểm\s*:|chủ\s+trì\s*:|thư\s+ký\s*:)",
+            re.IGNORECASE,
+        )
+        citation_noise_re = re.compile(
+            r"\b(?:nghị\s+quyết\s+số|nghị\s+quyết\s+hội\s+nghị|trọng\s+tâm\s+là\s+nghị\s+quyết|"
+            r"căn\s+cứ|điều\s+\d+|khoản\s+\d+|luật\s+số|theo\s+quy\s+định)\b",
+            re.IGNORECASE,
+        )
+
+        clean_lines: list[str] = []
+        for raw_ln in source.split("\n"):
+            ln = _clean_sentence_for_extractive(re.sub(r"[#*`_]", "", raw_ln)).strip()
+            if len(ln) >= 12 and not skip_line_re.match(ln):
+                clean_lines.append(ln)
+
+        # Ưu tiên 1a: Khớp trọn cụm "(Phiên khai mạc )?Kỳ họp ... Quốc hội khóa [IVX0-9]+"
+        pat_qh_full = re.compile(
+            r"((?:Phiên\s+khai\s+mạc\s+)?Kỳ\s+họp\s+[^.;\n]{5,70}?(?:,\s*)?Quốc\s+hội\s+khóa\s+[IVX0-9]+)",
+            re.IGNORECASE,
+        )
+        best_qh = ""
+        for ln in clean_lines:
+            if citation_noise_re.search(ln):
+                continue
+            for m in pat_qh_full.finditer(ln):
+                cand = _normalize_event_title(m.group(1))
+                # Ưu tiên bản có "Phiên khai mạc Kỳ họp..." nếu xuất hiện
+                if len(cand) <= 105:
+                    if not best_qh or (
+                        cand.lower().startswith("phiên khai mạc") and not best_qh.lower().startswith("phiên khai mạc")
+                    ) or (
+                        cand.lower().startswith("phiên khai mạc") == best_qh.lower().startswith("phiên khai mạc")
+                        and len(cand) > len(best_qh)
+                    ):
+                        best_qh = cand
+        if best_qh:
+            return best_qh
+
+        # Ưu tiên 1b: "(Phiên khai mạc )?Kỳ họp [^.,;\n]{5,80}"
+        pat_ky_hop = re.compile(
+            r"((?:Phiên\s+khai\s+mạc\s+)?Kỳ\s+họp\s+[^.,;\n]{5,80})",
+            re.IGNORECASE,
+        )
+        for ln in clean_lines:
+            if citation_noise_re.search(ln):
+                continue
+            m = pat_ky_hop.search(ln)
+            if m:
+                cand = _normalize_event_title(m.group(1))
+                if len(cand) >= 14 and not citation_noise_re.search(cand):
+                    return cand
+
+        # Ưu tiên 2: "(Hội nghị|Phiên họp|Cuộc họp) [^.,;\n]{5,80}" (tránh câu 'nghị quyết Hội nghị...' / 'trọng tâm là nghị quyết...')
+        pat_general = re.compile(
+            r"(?<!nghị\s+quyết\s)\b((?:Hội\s+nghị|Phiên\s+họp|Cuộc\s+họp)\s+[^.,;\n]{5,80})",
+            re.IGNORECASE,
+        )
+        for ln in clean_lines:
+            if citation_noise_re.search(ln):
+                continue
+            m = pat_general.search(ln)
+            if m:
+                prefix = ln[:m.start()].lower()
+                if re.search(r"(?:nghị\s+quyết|trọng\s+tâm\s+là)\s*$", prefix):
+                    continue
+                cand = _normalize_event_title(m.group(1))
+                cand_lower = cand.lower()
+                if (
+                    len(cand) >= 14
+                    and "thông tin chung" not in cand_lower
+                    and "nội dung diễn biến" not in cand_lower
+                    and not citation_noise_re.search(cand)
+                ):
+                    if len(cand) > 105:
+                        cand = cand[:102].rsplit(" ", 1)[0] + "..."
+                    return cand
+
+    if not title_clean:
+        return "Biên bản cuộc họp"
+    return _normalize_event_title(title_clean)
+
+
 _DIRECTIVE_VERBS = [
-    "đề nghị", "yêu cầu", "giao", "phối hợp", "quyết tâm hoàn thành",
-    "cần nỗ lực", "tập trung", "triển khai", "chỉ đạo", "hoàn thành",
-    "đôn đốc", "chủ trì", "thực hiện", "thống nhất",
+    "tiếp tục rà soát", "xem xét thông qua", "quy định rõ",
+    "đề nghị", "yêu cầu", "giao ", "hoàn thiện", "triển khai",
+    "rà soát", "chỉ đạo", "chủ trì", "phối hợp", "thẩm tra",
+    "tiếp thu", "chỉnh lý", "hoàn thành", "thực hiện", "thống nhất",
 ]
 
+_FORBIDDEN_TASK_PHRASES = [
+    "kính mời", "kính thưa", "kính chúc", "chào mừng",
+    "chào cờ", "kính giới thiệu", "xin trân trọng cảm ơn",
+    "rất vui lòng có mặt", "gửi lời chúc tới tổng bí thư",
+]
+
+# Danh mục cơ quan/đơn vị phụ trách thực tế (xếp cụm dài trước để khớp chính xác nhất)
 _COMMON_ASSIGNEES = [
+    "Ủy ban Pháp luật và Tư pháp",
+    "Ủy ban Kinh tế và Tài chính",
+    "Ủy ban Quốc phòng, An ninh và Đối ngoại",
+    "Ủy ban Khoa học, Công nghệ và Môi trường",
+    "Ủy ban Văn hóa và Xã hội",
+    "Ủy ban Dân nguyện và Giám sát",
+    "Ủy ban Thường vụ Quốc hội",
+    "Ủy ban Kiểm tra Trung ương",
+    "Ủy ban Công tác đại biểu",
+    "Cơ quan chủ trì soạn thảo",
+    "Cơ quan trình dự án luật",
+    "Cơ quan soạn thảo",
+    "Cơ quan thẩm tra",
+    "Tổng Kiểm toán Nhà nước",
+    "Kiểm toán Nhà nước",
+    "Tòa án nhân dân tối cao",
+    "Viện kiểm sát nhân dân tối cao",
+    "Mặt trận Tổ quốc Việt Nam",
+    "Thường trực Chính phủ",
+    "Các cơ quan của Quốc hội",
+    "Các vị đại biểu Quốc hội",
+    "Các đại biểu Quốc hội",
     "Các bộ, ngành, địa phương",
+    "Ủy ban nhân dân các tỉnh, thành phố",
+    "Ủy ban nhân dân",
+    "Bộ Nông nghiệp và Môi trường",
+    "Bộ Thông tin và Truyền thông",
+    "Bộ Khoa học và Công nghệ",
+    "Bộ Kế hoạch và Đầu tư",
+    "Bộ Giao thông Vận tải",
+    "Bộ Giáo dục và Đào tạo",
     "Hai Bộ Quốc phòng",
     "Bộ Quốc phòng",
     "Bộ Tài chính",
-    "Bộ Kế hoạch và Đầu tư",
+    "Bộ Tư pháp",
     "Bộ Công Thương",
-    "Bộ Giao thông Vận tải",
-    "Bộ Thông tin và Truyền thông",
-    "Ủy ban nhân dân các tỉnh, thành phố",
-    "Các doanh nghiệp và tập đoàn kinh tế",
+    "Bộ Công an",
+    "Bộ Xây dựng",
+    "Bộ Nội vụ",
+    "Bộ Y tế",
+    "Bộ Chính trị",
     "Ban Quản lý dự án",
     "Tổ công tác chuyên trách",
-    "Thường trực Chính phủ",
     "Các cơ quan tham mưu",
+    "Chính phủ",
+    "Quốc hội",
 ]
 
 _TIMEFRAME_PATTERNS = [
+    r"từ\s+ngày\s+\d{1,2}[/\-.]\d{1,2}[/\-.]\d{4}",
+    r"trước\s+ngày\s+\d{1,2}(?:[/\-.]\d{1,2}(?:[/\-.]\d{4})?|\s+tháng\s+\d{1,2}(?:\s+năm\s+\d{4})?)",
+    r"(?:vào\s+)?ngày\s+\d{1,2}\s+tháng\s+\d{1,2}\s+năm\s+\d{4}",
+    r"tại\s+đợt\s+\d+",
+    r"tại\s+kỳ\s+họp\s+thứ\s+[a-zà-ỹ0-9]+",
+    r"(?:trong|tại)\s+kỳ\s+họp\s+này",
     r"(?:trong\s+)?quý\s+[1-4ivx]+(?:\s+năm\s+\d{4})?",
-    r"(?:năm\s+)?202[5-9]",
     r"(?:trong\s+)?tháng\s+\d{1,2}(?:\s+năm\s+\d{4})?",
-    r"(?:sớm\s+triển\s+khai|khẩn\s+trương|trong\s+năm\s+nay|ngay\s+trong\s+tuần|kịp\s+thời)",
+    r"năm\s+202\d",
+    r"(?:tại\s+phiên\s+họp|sớm\s+triển\s+khai|khẩn\s+trương|trong\s+năm\s+nay|ngay\s+trong\s+tuần|kịp\s+thời)",
 ]
 
 
+def _is_forbidden_task_text(text: str) -> bool:
+    """Chặn tuyệt đối câu chào hỏi/lễ tân lọt vào bảng Nhiệm vụ."""
+    low = (text or "").lower()
+    return any(bad in low for bad in _FORBIDDEN_TASK_PHRASES)
+
+
+def _trim_task_title_cleanly(title: str, max_len: int = 128) -> str:
+    """
+    Cắt gọn tiêu đề Task theo ranh giới câu/mệnh đề trọn nghĩa:
+    TUYỆT ĐỐI không kết thúc bằng dấu phẩy ',', chấm phẩy ';' hoặc từ nối lửng lơ.
+    """
+    s = re.sub(r"\s+", " ", (title or "")).strip()
+    if not s:
+        return ""
+    if len(s) > max_len:
+        window = s[:max_len]
+        # Ưu tiên ngắt tại dấu chấm/chấm phẩy/hai chấm/phẩy gần cuối nhất (trên 55 ký tự)
+        cut_pos = -1
+        for sep in [". ", "; ", ": ", ", "]:
+            idx = window.rfind(sep)
+            if idx >= 55:
+                cut_pos = idx
+                break
+        if cut_pos > 0:
+            s = window[:cut_pos].strip()
+        else:
+            s = window.rsplit(" ", 1)[0].strip()
+
+    # Loại bỏ dấu phẩy/chấm phẩy/hai chấm/gạch ngang ở cuối
+    s = s.rstrip(" ,;:-–—")
+    # Loại bỏ từ nối/giới từ lửng lơ ở cuối câu
+    dangling_re = re.compile(
+        r"\s+\b(?:và|để|với|của|về|các|cho|trong|tại|nhằm|nhưng|hoặc|thì|là|đến|từ|trên|theo|như|mà|nên|khi)\b$",
+        re.IGNORECASE,
+    )
+    for _ in range(3):
+        new_s = dangling_re.sub("", s).rstrip(" ,;:-–—")
+        if new_s == s:
+            break
+        s = new_s
+
+    if s and not s.endswith((".", "!", "?")):
+        s = s + "."
+    return s
+
+
+def _detect_assignee_from_text(text: str, matched_verb: str | None = None) -> str | None:
+    """Tự động nhận diện Đơn vị / Cơ quan / Người phụ trách thực tế ngay trong câu chỉ đạo."""
+    if not text:
+        return None
+    s_clean = clean_vietnamese_transcript(text)
+    s_lower = s_clean.lower()
+
+    for org in _COMMON_ASSIGNEES:
+        if org.lower() in s_lower:
+            return org
+
+    if matched_verb:
+        match_after = re.search(
+            rf"{re.escape(matched_verb.strip())}\s+(?:cho\s+)?([A-ZÀ-Ỹ][\wÀ-ỹ\s,]{{2,55}}?)"
+            r"(?:\s+(?:cần|phải|tiếp\s+tục|tập\s+trung|chủ\s+trì|thực\s+hiện|hoàn\s+thành|rà\s+soát|nghiên\s+cứu|phối\s+hợp))",
+            s_clean,
+        )
+        if match_after:
+            cand = match_after.group(1).strip(" ,.:;")
+            if 4 <= len(cand) <= 60 and not _is_forbidden_task_text(cand):
+                return cand
+    return None
+
+
+def _extract_assignee_and_deadline(task_text: str, matched_verb: str | None = None) -> tuple[str, str]:
+    """
+    Quét tự động cả Đơn vị/Người phụ trách và Thời hạn ngay trong nội dung Task:
+      - Assignee: quét các cơ quan/chủ thể thực tế (Chính phủ, Quốc hội, Các vị đại biểu Quốc hội,
+        Cơ quan chủ trì soạn thảo, Ủy ban Pháp luật và Tư pháp, Bộ Tài chính, Bộ Tư pháp, Bộ Chính trị...).
+      - Deadline: quét mốc thời gian thực tế ('tại đợt 2', 'tại kỳ họp thứ 2', 'năm 2026',
+        'từ ngày 01/03/2027', 'trước ngày ...', 'trong kỳ họp này'...).
+      - Chỉ trả về '(Chưa đề cập trong bản ghi âm)' khi thực sự không có trong câu.
+    """
+    cleaned = clean_vietnamese_transcript(_clean_sentence_for_extractive(task_text or ""))
+    assignee = _detect_assignee_from_text(cleaned, matched_verb=matched_verb) or NOT_MENTIONED_TEXT
+
+    deadline = NOT_MENTIONED_TEXT
+    low = cleaned.lower()
+    for tf_regex in _TIMEFRAME_PATTERNS:
+        m = re.search(tf_regex, low, re.IGNORECASE)
+        if m:
+            raw_dl = m.group(0).strip(" ,.;:")
+            deadline = raw_dl[0].upper() + raw_dl[1:] if raw_dl else NOT_MENTIONED_TEXT
+            break
+
+    return assignee, deadline
+
+
+def _sanitize_and_filter_tasks(tasks: list[dict[str, Any]], source_text: str = "") -> list[dict[str, Any]]:
+    """
+    Làm sạch danh sách Tasks từ mọi nguồn (Gemini, Ollama, Rule-based):
+      - Xóa sạch nhãn [MM:SS] thô & sửa đồng âm Whisper.
+      - Loại bỏ tuyệt đối câu chào hỏi/lễ tân ('kính mời', 'kính thưa', 'kính chúc', 'chào mừng', 'chào cờ').
+      - Tự động điền Đơn vị phụ trách & Thời hạn từ chính nội dung câu qua _extract_assignee_and_deadline().
+      - Cắt tiêu đề trọn nghĩa theo ranh giới câu/mệnh đề (không kết thúc bằng dấu phẩy ',').
+      - Khử trùng lặp nhiệm vụ có độ tương đồng >= 0.80.
+    """
+    generic_assignees = {
+        "", "chưa rõ", "đơn vị được giao", "đơn vị phụ trách", "đơn vị liên quan",
+        "các đơn vị liên quan", NOT_MENTIONED_TEXT.lower(),
+    }
+    generic_deadlines = {
+        "", "chưa rõ", "kế hoạch sắp tới", "trong kế hoạch sắp tới", "theo kế hoạch",
+        NOT_MENTIONED_TEXT.lower(),
+    }
+    cleaned_tasks: list[dict[str, Any]] = []
+    seen_norms: list[str] = []
+
+    for item in tasks:
+        if not isinstance(item, dict):
+            continue
+        raw_title = str(item.get("title") or "").strip()
+        raw_desc = str(item.get("description") or "").strip()
+
+        # Xóa sạch mốc [MM:SS] thô & sửa đồng âm
+        title = clean_vietnamese_transcript(_clean_sentence_for_extractive(raw_title))
+        desc = clean_vietnamese_transcript(_clean_sentence_for_extractive(raw_desc)) if raw_desc else title
+        if not title or len(title) < 12:
+            continue
+
+        # Chặn tuyệt đối câu chào hỏi / lễ tân
+        if _is_forbidden_task_text(title) or _is_forbidden_task_text(desc):
+            continue
+
+        title = _trim_task_title_cleanly(title, max_len=128)
+        if not title or len(title) < 12:
+            continue
+
+        norm = _normalize_line_for_dedup(title)
+        if not norm or any(
+            norm == prev or difflib.SequenceMatcher(None, norm, prev).ratio() >= 0.80
+            for prev in seen_norms
+        ):
+            continue
+
+        auto_assignee, auto_deadline = _extract_assignee_and_deadline(f"{title} {desc}")
+
+        assignee = str(item.get("assignee_name") or item.get("assignee") or "").strip()
+        assignee = clean_vietnamese_transcript(_clean_sentence_for_extractive(assignee))
+        if assignee.lower() in generic_assignees or _is_forbidden_task_text(assignee):
+            assignee = auto_assignee
+
+        due_date = str(item.get("due_date") or item.get("deadline") or "").strip()
+        due_date = clean_vietnamese_transcript(_clean_sentence_for_extractive(due_date))
+        if due_date.lower() in generic_deadlines:
+            due_date = auto_deadline
+
+        seen_norms.append(norm)
+        cleaned_tasks.append({
+            "title": title,
+            "description": desc,
+            "assignee_name": assignee,
+            "due_date": due_date,
+            "priority": item.get("priority", "Medium"),
+        })
+
+    return cleaned_tasks[:12]
+
+
 def _rule_based_task_extractor(text: str) -> list[dict[str, Any]]:
-    """Quét văn bản trích xuất nhiệm vụ chỉ đạo tiếng Việt."""
-    sentences = re.split(r"(?<=[.!?])\s+", text)
-    extracted: list[dict[str, Any]] = []
-    seen_titles: set[str] = set()
+    """
+    Quét văn bản trích xuất nhiệm vụ chỉ đạo tiếng Việt:
+      - Áp chuẩn đồng âm và xóa sạch nhãn [MM:SS].
+      - Cấm tuyệt đối câu chào hỏi/lễ tân ('kính mời', 'kính thưa', 'kính chúc', 'chào mừng', 'chào cờ').
+      - Trích xuất tự động Đơn vị phụ trách & Thời hạn thực tế qua _extract_assignee_and_deadline().
+      - Cắt gọn tiêu đề theo ranh giới mệnh đề trọn nghĩa (không kết thúc bằng dấu phẩy ',').
+    """
+    cleaned_full = clean_vietnamese_transcript(text)
+    sentences = _split_real_sentences(cleaned_full)
+    candidates: list[tuple[int, dict[str, Any]]] = []
 
     for sentence in sentences:
-        s_clean = sentence.strip()
-        if len(s_clean) < 30 or len(s_clean) > 250:
+        s_clean = _clean_sentence_for_extractive(sentence).strip()
+        if len(s_clean) < 28 or len(s_clean) > 280:
+            continue
+        if _is_forbidden_task_text(s_clean):
             continue
 
         s_lower = s_clean.lower()
@@ -1840,73 +3159,83 @@ def _rule_based_task_extractor(text: str) -> list[dict[str, Any]]:
             if verb in s_lower:
                 matched_verb = verb
                 break
-
         if not matched_verb:
             continue
 
-        found_assignee = None
-        for org in _COMMON_ASSIGNEES:
-            if org.lower() in s_lower:
-                found_assignee = org
-                break
+        found_assignee, found_deadline = _extract_assignee_and_deadline(s_clean, matched_verb=matched_verb)
 
-        if not found_assignee:
-            match_after = re.search(
-                rf"{matched_verb}\s+(?:cho\s+)?([A-ZÀ-Ỹ][\w\s,]+?)(?:\s+(?:cần|phải|tiếp\s+tục|tập\s+trung|chủ\s+trì|thực\s+hiện|hoàn\s+thành))",
-                s_clean,
-            )
-            if match_after:
-                candidate = match_after.group(1).strip()
-                if len(candidate) < 60:
-                    found_assignee = candidate
+        title = re.sub(
+            r"^(?:theo\s+đó|mặt\s+khác|đồng\s+thời|ngoài\s+ra|kết\s+luận\s+hội\s+nghị|về\s+nội\s+dung\s+này|bên\s+cạnh\s+đó),?\s*",
+            "",
+            s_clean,
+            flags=re.IGNORECASE,
+        ).strip()
+        if title:
+            title = title[0].upper() + title[1:]
+        title = _trim_task_title_cleanly(title, max_len=128)
 
-        if not found_assignee:
-            found_assignee = "Các đơn vị liên quan"
+        # Chấm điểm ưu tiên câu có rõ cơ quan phụ trách, thời hạn thực tế & động từ mạnh
+        score = 0
+        if found_assignee != NOT_MENTIONED_TEXT:
+            score += 5
+        if any(v in s_lower for v in ["đề nghị", "yêu cầu", "giao ", "tiếp tục rà soát", "hoàn thiện", "xem xét thông qua", "quy định rõ"]):
+            score += 3
+        if found_deadline != NOT_MENTIONED_TEXT:
+            score += 2
 
-        found_deadline = None
-        for tf_regex in _TIMEFRAME_PATTERNS:
-            m = re.search(tf_regex, s_lower)
-            if m:
-                found_deadline = m.group(0).capitalize()
-                break
+        candidates.append((
+            score,
+            {
+                "title": title,
+                "description": s_clean,
+                "assignee_name": found_assignee,
+                "due_date": found_deadline,
+                "priority": "High" if any(k in s_lower for k in ["yêu cầu", "khẩn trương", "quyết tâm", "xem xét thông qua"]) else "Medium",
+            },
+        ))
 
-        if not found_deadline:
-            found_deadline = "Trong kế hoạch sắp tới"
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    raw_top = [c[1] for c in candidates[:20]]
+    return _sanitize_and_filter_tasks(raw_top, cleaned_full)[:8]
 
-        title = s_clean
-        title = re.sub(r"^(?:theo\s+đó|mặt\s+khác|đồng\s+thời|ngoài\s+ra|kết\s+luận\s+hội\s+nghị),\s*", "", title, flags=re.IGNORECASE)
-        if len(title) > 120:
-            title = title[:117] + "..."
 
-        title_key = title[:40].lower()
-        if title_key in seen_titles:
+_MAP_CHUNK_PROMPT = f"""Bạn là thư ký cuộc họp hành chính tại Việt Nam.
+{_STRICT_GROUNDING_RULES}
+Nhiệm vụ: Đọc đoạn gỡ băng dưới đây và rút trích đúng **3 đến 5 gạch đầu dòng cô đọng nhất** (tổng tối đa 120–150 từ).
+QUY TẮC BẮT BUỘC:
+- Bảo toàn chính xác mọi tên riêng, chức danh, tên dự án luật/tờ trình/nghị định và số liệu cụ thể (%, số lượng, điều khoản, ngày tháng).
+- CẤM chép lại câu chào hỏi, kính thưa, kính mời, kính giới thiệu, chúc mừng ('Kính thưa...', 'Xin trân trọng kính giới thiệu...', 'Xin kính chúc...', 'nhiệt liệt chào mừng...').
+- CẤM in các tiểu mục cứng lặp lại ('1. Chủ trì', '2. Nội dung', '3. Yêu cầu'), CẤM sinh đề mục La Mã 'I.', 'II.', 'III.', CẤM ghi nhãn 'Phần X/Y:'.
+- Chỉ trả về 3–5 dòng bắt đầu bằng '- ', không lặp lại cùng một ý, không thêm lời bình."""
+
+
+def _clean_map_chunk_output(raw_summary: str, max_bullets: int = 5, max_words: int = 160) -> str:
+    """Làm sạch kết quả 1 chunk Map: bỏ nhãn 'Phần X/Y', bỏ lời chào, khử lặp và giới hạn 3-5 gạch đầu dòng cô đọng."""
+    deduped = _deduplicate_minutes_lines(raw_summary)
+    kept: list[str] = []
+    word_total = 0
+    for ln in deduped.splitlines():
+        s = ln.strip()
+        if not s:
             continue
-        seen_titles.add(title_key)
-
-        extracted.append({
-            "title": title,
-            "description": s_clean,
-            "assignee_name": found_assignee,
-            "due_date": found_deadline,
-            "priority": "High" if ("quyết tâm" in s_lower or "khẩn trương" in s_lower or "yêu cầu" in s_lower) else "Medium",
-        })
-
-        if len(extracted) >= 8:
+        if re.match(r"^(?:I|II|III)\.\s+", s, re.IGNORECASE):
+            continue
+        if _is_protocol_or_greeting_line(s):
+            continue
+        if not s.startswith("- "):
+            s = "- " + re.sub(r"^(?:[-*•+–—]|\d+[.)])\s*", "", s).strip()
+        w_cnt = len(s.split())
+        if w_cnt < 5:
+            continue
+        if kept and (word_total + w_cnt > max_words or len(kept) >= max_bullets):
             break
-
-    return extracted
-
-
-_MAP_CHUNK_PROMPT = """Bạn là trợ lý thư ký ghi chép biên bản cuộc họp chuyên nghiệp tại Việt Nam.
-Nhiệm vụ: Hãy đọc đoạn gỡ băng sau, sửa các lỗi chính tả nghe nhầm và tóm tắt thành 3-5 gạch đầu dòng rõ ràng, chuẩn xác về:
-(1) Ai phát biểu / chủ trì
-(2) Nội dung thảo luận chính
-(3) Các yêu cầu / đề nghị / nhiệm vụ cụ thể được giao.
-Yêu cầu: Viết tiếng Việt chuẩn mực, súc tích, dạng gạch đầu dòng ngắn gọn. KHÔNG xuất JSON. KHÔNG thêm lời mở đầu hay kết thúc."""
+        kept.append(s)
+        word_total += w_cnt
+    return "\n".join(kept)
 
 
 def _run_map_phase(chunks: list[str], meeting_id: int = 0) -> list[str]:
-    """Bước Map tóm tắt từng phần."""
+    """Bước Map tóm tắt cô đọng từng phân đoạn bằng Ollama (chống lặp token, không gắn nhãn Phần X/Y)."""
     total_chunks = len(chunks)
     chunk_summaries: list[str] = []
 
@@ -1918,121 +3247,328 @@ def _run_map_phase(chunks: list[str], meeting_id: int = 0) -> list[str]:
             update_progress(
                 meeting_id,
                 progress_percent=current_progress,
-                current_step_detail=f"Đang phân tích chuyên sâu phần {i + 1}/{total_chunks}...",
+                current_step_detail=f"Đang phân tích cô đọng phân đoạn {i + 1}/{total_chunks} (Local AI)...",
             )
 
-        user_message = f"--- BẮT ĐẦU ĐOẠN GỠ BĂNG PHẦN {i + 1}/{total_chunks} ---\n{chunk}\n--- HẾT ĐOẠN GỠ BĂNG ---"
+        clean_chunk = clean_vietnamese_transcript(chunk)
+        user_message = f"--- NỘI DUNG LỜI THOẠI ---\n{clean_chunk}\n--- HẾT ---"
         try:
-            summary = _call_ollama_raw(_MAP_CHUNK_PROMPT, user_message, num_predict=1500, temperature=0.1)
+            summary = _call_ollama_raw(_MAP_CHUNK_PROMPT, user_message, num_predict=600, temperature=0.2)
             summary = summary.replace("```markdown", "").replace("```", "").strip()
-            if len(summary) < 30:
-                raise ValueError("Ollama trả về tóm tắt quá ngắn.")
-            chunk_summaries.append(f"### Phần {i + 1}/{total_chunks}:\n{summary}")
+            summary = _strip_ungrounded_and_meta_lines(summary, clean_chunk)
+            cleaned_summary = _clean_map_chunk_output(summary, max_bullets=5, max_words=155)
+            if len(cleaned_summary) < 30:
+                raise ValueError("Ollama trả về tóm tắt quá ngắn sau khi lọc nhiễu.")
+            chunk_summaries.append(cleaned_summary)
         except Exception as chunk_err:
-            logger.warning("⚠️ Lỗi Ollama ở chunk %d/%d: %s. Chuyển sang Extractive...", i + 1, total_chunks, chunk_err)
-            extractive_summary = _extractive_chunk_summary(chunk)
-            chunk_summaries.append(f"### Phần {i + 1}/{total_chunks}:\n{extractive_summary}")
+            logger.error(
+                "⚠️ [Ollama Map] Lỗi Ollama ở chunk %d/%d: %s. Chuyển sang Pure Extractive...\n%s",
+                i + 1,
+                total_chunks,
+                chunk_err,
+                traceback.format_exc(),
+            )
+            extractive_summary = _extractive_chunk_summary(clean_chunk, max_sentences=4)
+            cleaned_ext = _clean_map_chunk_output(extractive_summary, max_bullets=4, max_words=150)
+            if cleaned_ext:
+                chunk_summaries.append(cleaned_ext)
 
         gc.collect()
 
     return chunk_summaries
 
 
-_REDUCE_SYNTHESIS_PROMPT = """Bạn là thư ký trưởng tổng hợp biên bản cuộc họp chính thức của doanh nghiệp / cơ quan tại Việt Nam.
-Dưới đây là tóm tắt các phần diễn biến trong cuộc họp.
-Nhiệm vụ: Hãy tổng hợp thành một Biên bản cuộc họp chuẩn chỉnh, trang trọng, mạch lạc gồm đúng 3 phần:
-
-I. TỔNG QUAN & TÓM TẮT ĐIỀU HÀNH
-(Tổng kết cô đọng 1-2 đoạn văn về bối cảnh, mục tiêu, thành phần và tinh thần chung của cuộc họp)
-
-II. NỘI DUNG DIỄN BIẾN THẢO LUẬN CHI TIẾT
-(Trình bày rõ ràng các chủ đề thảo luận lớn, ý kiến phát biểu của các bên và các giải pháp được đề xuất dưới dạng gạch đầu dòng)
-
-III. KẾT LUẬN & CHỈ ĐẠO TRỌNG TÂM
-(Các quyết sách đã chốt, định hướng hành động và yêu cầu của người chủ trì)
-
-Yêu cầu: Viết tiếng Việt chuẩn thể thức hành chính, không dùng các ký hiệu thừa, không sinh JSON."""
+_THEMATIC_SECTION_TITLES = (
+    "1. Khai mạc và thông qua chương trình làm việc",
+    "2. Trình bày Tờ trình, Báo cáo và Thẩm tra các dự án luật, nội dung trọng tâm",
+    "3. Thảo luận, kiến nghị và định hướng triển khai thực hiện",
+)
 
 
-def _run_reduce_phase(chunk_summaries: list[str], full_transcript: str, meeting_id: int = 0) -> str:
-    """Bước Reduce tổng hợp biên bản."""
+def _group_bullets_thematically(chunk_summaries: list[str], max_total_words: int = 2100) -> list[tuple[str, list[str]]]:
+    """
+    Gộp các gạch đầu dòng từ pha Map thành 3 nhóm diễn biến logic (không có nhãn 'Phần X/Y'),
+    khử trùng lặp toàn cục và khống chế độ dài gọn gàng (~1.200 – 2.200 từ cho Phần II).
+    """
+    merged_text = _deduplicate_minutes_lines("\n".join(chunk_summaries))
+    bullets: list[str] = []
+    for ln in merged_text.splitlines():
+        s = ln.strip()
+        if not s or re.match(r"^(?:I|II|III)\.\s+", s, re.IGNORECASE):
+            continue
+        if _is_protocol_or_greeting_line(s):
+            continue
+        if not s.startswith("- "):
+            s = "- " + re.sub(r"^(?:[-*•+–—]|\d+[.)])\s*", "", s).strip()
+        if len(s.split()) >= 5:
+            bullets.append(s)
+
+    if not bullets:
+        return []
+
+    n = len(bullets)
+    g1: list[str] = []
+    g2: list[str] = []
+    g3: list[str] = []
+
+    opening_re = re.compile(r"\b(?:khai\s+mạc|chương\s+trình\s+(?:kỳ\s+họp|làm\s+việc)|thông\s+qua\s+chương\s+trình|tuyên\s+bố\s+khai\s+mạc|diễn\s+văn\s+khai\s+mạc)\b", re.IGNORECASE)
+    discuss_re = re.compile(r"\b(?:thảo\s+luận|kiến\s+nghị|đề\s+nghị|yêu\s+cầu|định\s+hướng|triển\s+khai|kết\s+luận|tiếp\s+thu|chỉnh\s+lý|bế\s+mạc|thống\s+nhất)\b", re.IGNORECASE)
+    report_re = re.compile(r"\b(?:tờ\s+trình|thẩm\s+tra|dự\s+án\s+luật|dự\s+thảo|báo\s+cáo|luật\s+|nghị\s+quyết|sửa\s+đổi|bổ\s+sung|tỷ\s+lệ|điều\s+\d+)\b", re.IGNORECASE)
+
+    for idx, b in enumerate(bullets):
+        pos = idx / max(n, 1)
+        if pos < 0.22 and (opening_re.search(b) or not report_re.search(b)):
+            g1.append(b)
+        elif pos >= 0.72 and discuss_re.search(b):
+            g3.append(b)
+        elif report_re.search(b):
+            g2.append(b)
+        elif discuss_re.search(b):
+            g3.append(b)
+        elif pos < 0.20:
+            g1.append(b)
+        elif pos > 0.78:
+            g3.append(b)
+        else:
+            g2.append(b)
+
+    # Cân bằng độ dài để tổng Phần II nằm gọn trong max_total_words (~1.200 – 2.100 từ)
+    groups_raw = [
+        (_THEMATIC_SECTION_TITLES[0], g1, int(max_total_words * 0.22)),
+        (_THEMATIC_SECTION_TITLES[1], g2, int(max_total_words * 0.50)),
+        (_THEMATIC_SECTION_TITLES[2], g3, int(max_total_words * 0.28)),
+    ]
+    result: list[tuple[str, list[str]]] = []
+    for title, items, budget in groups_raw:
+        if not items:
+            continue
+        selected: list[str] = []
+        used_words = 0
+        for it in items:
+            w = len(it.split())
+            if selected and used_words + w > budget:
+                continue
+            selected.append(it)
+            used_words += w
+        if selected:
+            result.append((title, selected))
+    return result
+
+
+_REDUCE_SYNTHESIS_PROMPT = f"""Bạn là thư ký trưởng biên tập biên bản cuộc họp chuẩn Nghị định 30/2020/NĐ-CP tại Việt Nam.
+{_STRICT_GROUNDING_RULES}
+Nhiệm vụ: Gộp gọn các gạch đầu dòng diễn biến dưới đây thành một mục diễn biến mạch lạc, súc tích bằng tiếng Việt hành chính.
+QUY TẮC BẮT BUỘC:
+1. Gộp các ý cùng chủ đề/cùng diễn giả thành các gạch đầu dòng gọn rõ, TUYỆT ĐỐI KHÔNG lặp lại cùng một ý hoặc câu.
+2. Bảo toàn 100% tên riêng, chức danh, cơ quan, tên dự án luật/tờ trình và mọi số liệu cụ thể (%, số hiệu, điều khoản).
+3. TUYỆT ĐỐI KHÔNG ghi nhãn 'Phần X/Y:', KHÔNG sinh tiêu đề La Mã 'I.', 'II.', 'III.', KHÔNG chép lại câu chào hỏi/kính thưa.
+4. Trả về trực tiếp các gạch đầu dòng ('- ...') súc tích (khoảng 350–550 từ cho mục này), không viết lời mở đầu hay kết thúc."""
+
+
+def _run_reduce_phase(
+    chunk_summaries: list[str],
+    full_transcript: str,
+    meeting_id: int = 0,
+    secretary_notes: str | None = None,
+) -> str:
+    """
+    Bước Reduce tổng hợp biên bản chuẩn 3 phần Nghị định 30 (1.200 – 2.500 từ, ~3–5 trang A4):
+      - Phần I: Trích xuất chuẩn hóa từ transcript đã sửa đồng âm và khử trùng lặp chức danh.
+      - Phần II: Gộp theo 3 mục diễn biến logic (không nhãn Phần X/Y), dùng Ollama Reduce
+        với repeat_penalty=1.25, repeat_last_n=128, temperature=0.2, tổng num_predict <= 1800.
+      - Phần III: Tổng hợp kết luận, kiến nghị và phân công thực tế.
+      - Cuối cùng bắt buộc đi qua _deduplicate_minutes_lines().
+    """
     if meeting_id > 0:
         update_progress(
             meeting_id,
             progress_percent=86,
-            current_step_detail="Đang tổng hợp các phần thành biên bản toàn diện...",
+            current_step_detail="Đang gộp nhóm chủ đề và hoàn thiện biên bản chuẩn Nghị định 30...",
         )
 
-    combined_input = "\n\n".join(chunk_summaries)
-    user_message = (
-        f"Dưới đây là các phần diễn biến chi tiết của cuộc họp:\n\n"
-        f"{combined_input}\n\n"
-        f"Hãy tổng hợp thành biên bản họp hoàn chỉnh theo đúng cấu trúc 3 phần quy định."
+    clean_transcript = clean_vietnamese_transcript(full_transcript)
+    meta = _extract_metadata_from_transcript(clean_transcript, secretary_notes=secretary_notes)
+    # Hậu kiểm chống ảo giác trên toàn bộ chunk_summaries trước khi gộp nhóm
+    grounded_chunks = [_strip_ungrounded_and_meta_lines(cs, clean_transcript) for cs in chunk_summaries]
+    grouped_sections = _group_bullets_thematically(grounded_chunks, max_total_words=1750)
+
+    if not grouped_sections:
+        return _format_fallback_minutes(grounded_chunks, clean_transcript, secretary_notes=secretary_notes)
+
+    section_2_blocks: list[str] = []
+    # Phân bổ ngân sách tối đa 1800 token cho toàn bộ pha Reduce (600 token/nhóm cho 3 nhóm)
+    per_group_predict = min(1800 // max(len(grouped_sections), 1), 600)
+
+    for sec_title, bullets in grouped_sections:
+        raw_group_text = "\n".join(bullets)
+        # Cắt an toàn đầu vào <= 5500 ký tự để luôn nằm gọn trong num_ctx=4096 của Ollama
+        prompt_input = raw_group_text[:5500]
+        user_msg = (
+            f"Chủ đề mục: {sec_title}\n"
+            f"Các điểm diễn biến đã ghi nhận:\n{prompt_input}\n\n"
+            "Hãy biên tập gọn lại thành các gạch đầu dòng mạch lạc, giữ đủ tên riêng, chức danh, tên luật và số liệu, "
+            "TUYỆT ĐỐI KHÔNG tự bịa số hiệu văn bản hay tên người ngoài danh sách trên, không in chú thích hay lời dẫn."
+        )
+        synthesized = ""
+        try:
+            res_txt = _call_ollama_raw(
+                _REDUCE_SYNTHESIS_PROMPT,
+                user_msg,
+                num_predict=per_group_predict,
+                temperature=0.2,
+            )
+            res_txt = res_txt.replace("```markdown", "").replace("```", "").strip()
+            res_txt = _strip_ungrounded_and_meta_lines(res_txt, clean_transcript)
+            res_txt = _deduplicate_minutes_lines(res_txt)
+            # Xóa tiêu đề La Mã nếu model lỡ sinh
+            res_txt = re.sub(r"(?m)^\s*(?:I|II|III)\.\s+.*$", "", res_txt).strip()
+            if len(res_txt.split()) >= 45:
+                synthesized = res_txt
+        except Exception as grp_err:
+            logger.warning("⚠️ [Ollama Reduce] Lỗi gộp nhóm '%s': %s. Dùng bản đã khử trùng lặp trực tiếp.", sec_title, grp_err)
+
+        # Nếu Ollama sinh quá ngắn hoặc lỗi, dùng trực tiếp các gạch đầu dòng đã khử trùng lặp của nhóm
+        final_body = synthesized if synthesized else raw_group_text
+        section_2_blocks.append(f"{sec_title}\n{final_body}")
+
+    section_2_combined = "\n\n".join(section_2_blocks)
+
+    # Extractive Anchor: Bổ sung các câu neo giàu thực thể/tên luật/số liệu có thật bị Ollama 1.5B bỏ sót
+    anchors = _extract_extractive_anchors(clean_transcript, section_2_combined, max_anchors=8)
+    if anchors:
+        target_idx = 1 if len(section_2_blocks) >= 2 else 0
+        section_2_blocks[target_idx] = section_2_blocks[target_idx] + "\n" + "\n".join(anchors)
+        section_2_combined = "\n\n".join(section_2_blocks)
+
+    # Bảo đảm độ dài mục tiêu (1.200 – 2.500 từ): bổ sung nếu quá ngắn (< 1.050 từ trên cuộc họp dài)
+    if len(clean_transcript) > 15000 and len(section_2_combined.split()) < 1050:
+        existing_low = section_2_combined.lower()
+        cur_words = len(section_2_combined.split())
+        supplement_blocks: list[str] = []
+        for idx, (sec_title, bullets) in enumerate(grouped_sections):
+            base_block = section_2_blocks[idx]
+            extras: list[str] = []
+            for b in bullets:
+                if cur_words >= 1550:
+                    break
+                norm_b = _normalize_line_for_dedup(b)
+                if norm_b and norm_b[:40] not in existing_low:
+                    extras.append(b)
+                    cur_words += len(b.split())
+            if extras:
+                supplement_blocks.append(base_block + "\n" + "\n".join(extras))
+            else:
+                supplement_blocks.append(base_block)
+        section_2_combined = "\n\n".join(supplement_blocks)
+
+    # Khống chế trần Phần II <= 2.000 từ để toàn văn (Phần I + II + III) luôn gọn trong 1.200 – 2.500 từ
+    if len(section_2_combined.split()) > 2000:
+        trimmed_lines: list[str] = []
+        wc = 0
+        for ln in section_2_combined.splitlines():
+            s = ln.strip()
+            if not s:
+                if trimmed_lines and trimmed_lines[-1] != "":
+                    trimmed_lines.append("")
+                continue
+            is_sub = bool(re.match(r"^\d+\.\s+", s))
+            w = len(s.split())
+            if not is_sub and wc + w > 2000:
+                continue
+            trimmed_lines.append(s)
+            wc += w
+        section_2_combined = "\n".join(trimmed_lines).strip()
+
+    conclusion_candidates = _extract_conclusion_sentences(clean_transcript, max_items=6)
+    if secretary_notes and secretary_notes.strip():
+        conclusion_candidates.insert(0, f"Ghi chú trọng tâm của Thư ký: {secretary_notes.strip()}")
+    conclusion_text = (
+        "\n".join(f"- {c}" for c in conclusion_candidates)
+        if conclusion_candidates
+        else f"- {NOT_MENTIONED_TEXT}"
     )
 
-    try:
-        minutes_text = _call_ollama_raw(_REDUCE_SYNTHESIS_PROMPT, user_message, num_predict=3500, temperature=0.1)
-        minutes_text = minutes_text.replace("```markdown", "").replace("```", "").strip()
-
-        if "I." in minutes_text and ("II." in minutes_text or "III." in minutes_text):
-            return minutes_text
-
-        return _format_fallback_minutes(chunk_summaries, full_transcript)
-    except Exception as reduce_err:
-        logger.warning("⚠️ Lỗi Ollama ở bước Reduce: %s. Chuyển sang tổng hợp cấu trúc trực tiếp...", reduce_err)
-        return _format_fallback_minutes(chunk_summaries, full_transcript)
-
-
-def _format_fallback_minutes(chunk_summaries: list[str], full_transcript: str) -> str:
-    """Tổ chức biên bản có cấu trúc 3 phần chuẩn Thư ký Hành chính dựa 100% trên dữ liệu thực tế của transcript."""
-    raw_sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", full_transcript) if len(s.strip()) > 20]
-    intro_sentences = raw_sentences[:3] if raw_sentences else []
-    exec_summary = " ".join(intro_sentences) if intro_sentences else "Theo chương trình kỳ họp / Chưa nêu cụ thể."
-
-    detailed_sections: list[str] = []
-    for s in chunk_summaries:
-        cleaned_section = re.sub(r"^###\s*", "", s).strip()
-        if cleaned_section:
-            detailed_sections.append(cleaned_section)
-
-    if not detailed_sections and raw_sentences:
-        detailed_sections = [f"- {s}" for s in raw_sentences[3:15]]
-
-    # Trích xuất kết luận từ các câu thực tế có từ khóa chỉ đạo
-    conclusion_candidates = [
-        s for s in raw_sentences
-        if any(kw in s.lower() for kw in ["kết luận", "chỉ đạo", "yêu cầu", "thống nhất", "giao", "đề nghị"])
-    ]
-    if conclusion_candidates:
-        conclusion_text = "\n".join(f"- {s}" for s in conclusion_candidates[:8])
-    else:
-        conclusion_text = "- Tiếp tục bám sát các nội dung chỉ đạo đã nêu trong bản ghi cuộc họp."
-
-    return (
-        f"I. THÔNG TIN CHUNG & BỐI CẢNH ĐIỀU HÀNH\n"
-        f"{exec_summary}\n\n"
-        f"II. DIỄN BIẾN THẢO LUẬN CHI TIẾT\n"
-        + "\n\n".join(detailed_sections)
-        + f"\n\nIII. KẾT LUẬN & GIAO NHIỆM VỤ TRỌNG TÂM\n"
+    assembled = (
+        "I. THÔNG TIN CHUNG\n"
+        f"- Thời gian: {meta['time']}\n"
+        f"- Địa điểm: {meta['location']}\n"
+        f"- Chủ trì: {meta['chair']}\n"
+        f"- Thư ký: {meta['secretary']}\n"
+        f"- Thành phần tham dự: {meta['attendees']}\n\n"
+        "II. NỘI DUNG DIỄN BIẾN CUỘC HỌP\n\n"
+        f"{section_2_combined}\n\n"
+        "III. KẾT LUẬN VÀ PHÂN CÔNG NHIỆM VỤ\n"
         f"{conclusion_text}"
     )
+    return _deduplicate_minutes_lines(_strip_ungrounded_and_meta_lines(assembled, clean_transcript))
+
+
+def _format_fallback_minutes(
+    chunk_summaries: list[str],
+    full_transcript: str,
+    secretary_notes: str | None = None,
+) -> str:
+    """
+    Tổ chức biên bản có cấu trúc 3 phần chuẩn Nghị định 30 dựa 100% trên dữ liệu trích xuất có thật từ raw_transcript.
+    Gộp theo 3 nhóm diễn biến logic, xóa sạch 'Phần X/Y:', giới hạn 1.200 – 2.500 từ và khử trùng lặp hoàn toàn.
+    """
+    if len(_strip_timestamps_for_length_check(full_transcript)) < MIN_VALID_TRANSCRIPT_CHARS:
+        raise ValueError(
+            f"Bản gỡ băng quá ngắn (< {MIN_VALID_TRANSCRIPT_CHARS} ký tự), không thể lập biên bản."
+        )
+
+    clean_transcript = clean_vietnamese_transcript(full_transcript)
+    meta = _extract_metadata_from_transcript(clean_transcript, secretary_notes=secretary_notes)
+
+    source_chunks = chunk_summaries
+    if not source_chunks:
+        extracted = _extractive_chunk_summary(clean_transcript, max_sentences=18)
+        source_chunks = [extracted] if extracted else []
+
+    grouped = _group_bullets_thematically(source_chunks, max_total_words=1950)
+    if grouped:
+        section_2_text = "\n\n".join(f"{title}\n" + "\n".join(items) for title, items in grouped)
+    else:
+        section_2_text = _extractive_chunk_summary(clean_transcript, max_sentences=12) or f"- {NOT_MENTIONED_TEXT}"
+
+    conclusion_candidates = _extract_conclusion_sentences(clean_transcript, max_items=8)
+    if conclusion_candidates:
+        conclusion_text = "\n".join(f"- {s}" for s in conclusion_candidates)
+    else:
+        conclusion_text = f"- {NOT_MENTIONED_TEXT}"
+
+    assembled = (
+        "I. THÔNG TIN CHUNG\n"
+        f"- Thời gian: {meta['time']}\n"
+        f"- Địa điểm: {meta['location']}\n"
+        f"- Chủ trì: {meta['chair']}\n"
+        f"- Thư ký: {meta['secretary']}\n"
+        f"- Thành phần tham dự: {meta['attendees']}\n\n"
+        "II. NỘI DUNG DIỄN BIẾN CUỘC HỌP\n\n"
+        f"{section_2_text}\n\n"
+        "III. KẾT LUẬN VÀ PHÂN CÔNG NHIỆM VỤ\n"
+        f"{conclusion_text}"
+    )
+    return _deduplicate_minutes_lines(assembled)
 
 
 _TASK_EXTRACTION_PROMPT = """Bạn là trợ lý AI chuyên trích xuất công việc (Action Items) từ nội dung cuộc họp tại Việt Nam.
-Nhiệm vụ: Hãy đọc kỹ biên bản cuộc họp và trích xuất danh sách tất cả các công việc, chỉ đạo, nhiệm vụ được giao.
-Chỉ trả về duy nhất JSON hợp lệ là một mảng (array) các object có dạng:
+Nhiệm vụ: Đọc kỹ biên bản cuộc họp và trích xuất 5 đến 10 nhiệm vụ, chỉ đạo, kiến nghị cụ thể có thật.
+QUY TẮC BẮT BUỘC:
+- CẤM tuyệt đối đưa câu chào hỏi, kính mời, kính thưa, kính chúc, chào mừng, chào cờ vào danh sách nhiệm vụ.
+- KHÔNG chèn nhãn thời gian [MM:SS] vào tiêu đề.
+- BẮT BUỘC điền rõ Đơn vị / Cơ quan phụ trách thực tế nêu trong câu (vd: Chính phủ, Quốc hội, Cơ quan chủ trì soạn thảo, Ủy ban Pháp luật và Tư pháp, Bộ Tài chính, Bộ Tư pháp...).
+Chỉ trả về duy nhất JSON hợp lệ là một mảng (array) các object:
 [
   {
-    "title": "Tên nhiệm vụ ngắn gọn (dưới 100 ký tự)",
+    "title": "Tên nhiệm vụ cụ thể (dưới 110 ký tự)",
     "description": "Chi tiết yêu cầu thực hiện",
-    "assignee": "Tên người hoặc đơn vị phụ trách",
+    "assignee": "Tên cơ quan/đơn vị hoặc người phụ trách thực tế",
     "deadline": "Thời hạn hoàn thành",
     "priority": "High"
   }
 ]
-QUY TẮC:
-- Nếu không có công việc nào, trả về [].
-- KHÔNG viết bất kỳ chữ nào bên ngoài JSON."""
+KHÔNG viết bất kỳ chữ nào bên ngoài JSON."""
 
 
 def _run_task_extraction(
@@ -2040,7 +3576,7 @@ def _run_task_extraction(
     full_transcript: str,
     meeting_id: int = 0,
 ) -> list[dict[str, Any]]:
-    """Trích xuất danh sách công việc kết hợp LLM + Rule-based Extractor."""
+    """Trích xuất danh sách công việc kết hợp LLM + Rule-based Extractor + bộ lọc sạch câu lễ tân & gán đơn vị phụ trách."""
     if meeting_id > 0:
         update_progress(
             meeting_id,
@@ -2051,8 +3587,10 @@ def _run_task_extraction(
     extracted_tasks: list[dict[str, Any]] = []
 
     try:
-        user_message = f"--- BIÊN BẢN VÀ DIỄN BIẾN CUỘC HỌP ---\n{minutes_text}\n--- HẾT NỘI DUNG ---"
-        raw_json_res = _call_ollama_json(_TASK_EXTRACTION_PROMPT, user_message, num_predict=2500, temperature=0.1)
+        # Cắt đầu vào vừa vặn trong num_ctx=4096 để Ollama không bị tràn/lặp
+        compact_minutes = minutes_text[:6500]
+        user_message = f"--- BIÊN BẢN VÀ DIỄN BIẾN CUỘC HỌP ---\n{compact_minutes}\n--- HẾT NỘI DUNG ---"
+        raw_json_res = _call_ollama_json(_TASK_EXTRACTION_PROMPT, user_message, num_predict=1000, temperature=0.2)
         parsed = _parse_tasks_json(raw_json_res)
         if parsed and isinstance(parsed, list):
             for item in parsed:
@@ -2060,23 +3598,21 @@ def _run_task_extraction(
                     extracted_tasks.append({
                         "title": str(item.get("title")).strip(),
                         "description": item.get("description") or None,
-                        "assignee_name": item.get("assignee") or item.get("assignee_name") or "Đơn vị được giao",
-                        "due_date": item.get("deadline") or item.get("due_date") or "Kế hoạch sắp tới",
+                        "assignee_name": item.get("assignee") or item.get("assignee_name") or "",
+                        "due_date": item.get("deadline") or item.get("due_date") or "Theo kế hoạch kỳ họp",
                         "priority": item.get("priority", "Medium"),
                     })
     except Exception as llm_task_err:
-        logger.warning("⚠️ Lỗi Ollama khi trích xuất tasks: %s", llm_task_err)
+        logger.error("⚠️ [Ollama Tasks] Lỗi trích xuất tasks: %s\n%s", llm_task_err, traceback.format_exc())
 
-    if len(extracted_tasks) < 3:
-        logger.info("🔍 Kích hoạt Smart Rule-based Extractor...")
+    extracted_tasks = _sanitize_and_filter_tasks(extracted_tasks, full_transcript)
+
+    if len(extracted_tasks) < 5:
+        logger.info("🔍 Bổ sung nhiệm vụ chính xác từ Smart Rule-based Extractor...")
         rule_tasks = _rule_based_task_extractor(full_transcript)
-        existing_titles = {t["title"].strip().lower() for t in extracted_tasks}
-        for rt in rule_tasks:
-            if rt["title"].strip().lower() not in existing_titles:
-                extracted_tasks.append(rt)
-                existing_titles.add(rt["title"].strip().lower())
+        extracted_tasks = _sanitize_and_filter_tasks(extracted_tasks + rule_tasks, full_transcript)
 
-    return extracted_tasks
+    return extracted_tasks[:10]
 
 
 def _parse_tasks_json(raw: str) -> list[dict]:
@@ -2130,30 +3666,37 @@ def _run_single_pass(transcript_text: str, meeting_id: int = 0) -> dict[str, Any
     }
 
 
-def _run_llm_generation(transcript_text: str, meeting_id: int = 0) -> dict[str, Any]:
-    """Router xử lý bằng Local Ollama Map-Reduce / Extractive."""
+def _run_llm_generation(
+    transcript_text: str,
+    meeting_id: int = 0,
+    secretary_notes: str | None = None,
+) -> dict[str, Any]:
+    """Router xử lý bằng Local Ollama Map-Reduce / Pure Extractive."""
     start_time = time.perf_counter()
     chunks = _chunk_transcript(transcript_text)
     total_chunks = len(chunks)
 
     try:
         if total_chunks <= 1:
-            result = _run_single_pass(transcript_text, meeting_id=meeting_id)
+            chunk_summaries = _run_map_phase([transcript_text], meeting_id=meeting_id)
+            minutes = _run_reduce_phase(chunk_summaries, transcript_text, meeting_id=meeting_id, secretary_notes=secretary_notes)
+            tasks = _run_task_extraction(minutes, transcript_text, meeting_id=meeting_id)
+            result = {"minutes": minutes, "tasks": tasks}
         else:
             chunk_summaries = _run_map_phase(chunks, meeting_id=meeting_id)
-            minutes = _run_reduce_phase(chunk_summaries, transcript_text, meeting_id=meeting_id)
+            minutes = _run_reduce_phase(chunk_summaries, transcript_text, meeting_id=meeting_id, secretary_notes=secretary_notes)
             tasks = _run_task_extraction(minutes, transcript_text, meeting_id=meeting_id)
             result = {
                 "minutes": minutes,
                 "tasks": tasks,
             }
     except Exception as exc:
-        logger.warning("⚠️ Local Ollama pipeline gặp lỗi: %s. Kích hoạt Extractive Fallback...", exc)
+        logger.error("⚠️ Local Ollama pipeline gặp lỗi: %s. Kích hoạt Pure Extractive Fallback...\n%s", exc, traceback.format_exc())
         chunk_summaries = [
-            f"### Phần {i + 1}/{total_chunks}:\n{_extractive_chunk_summary(c)}"
-            for i, c in enumerate(chunks)
+            _clean_map_chunk_output(_extractive_chunk_summary(c, max_sentences=4), max_bullets=4, max_words=150)
+            for c in chunks
         ]
-        fallback_minutes = _format_fallback_minutes(chunk_summaries, transcript_text)
+        fallback_minutes = _format_fallback_minutes(chunk_summaries, transcript_text, secretary_notes=secretary_notes)
         fallback_tasks = _rule_based_task_extractor(transcript_text)
         result = {
             "minutes": fallback_minutes,
@@ -2172,13 +3715,19 @@ async def generate_minutes_and_tasks(
     secretary_notes: str | None = None,
 ) -> dict[str, Any]:
     """
-    Entry point tạo biên bản và trích xuất tasks – Kiến trúc Hybrid Zero-503:
-      1. Ưu tiên Google Gemini API (trích xuất cấu trúc 3 phần + tasks mảng 5-10 việc, hoặc theo Custom Template .docx).
-      2. Nếu không có key hoặc lỗi: Tự động fallback sang Local Ollama / Extractive Fallback.
-      3. Tuyệt đối không bao giờ văng HTTP 503.
+    Entry point tạo biên bản và trích xuất tasks – Kiến trúc Hybrid Grounded:
+      1. Từ chối transcript rỗng hoặc quá ngắn (< 50 ký tự thực) -> không bao giờ bịa biên bản.
+      2. Ưu tiên Google Gemini API (trích xuất cấu trúc 3 phần + tasks mảng 4-12 việc, hoặc theo Custom Template .docx).
+      3. Nếu không có key hoặc lỗi: Tự động fallback sang Local Ollama / Pure Extractive Fallback (100% trích từ raw_transcript).
     """
-    if not text or not text.strip():
-        raise ValueError("Văn bản transcript không được rỗng.")
+    if not text or len(_strip_timestamps_for_length_check(text)) < MIN_VALID_TRANSCRIPT_CHARS:
+        raise ValueError(
+            f"Bản gỡ băng rỗng hoặc quá ngắn (dưới {MIN_VALID_TRANSCRIPT_CHARS} ký tự nội dung thực). "
+            "Không đủ dữ liệu để lập biên bản cuộc họp."
+        )
+
+    # Luôn chuẩn hóa lỗi đồng âm tiếng Việt trước khi tổng hợp biên bản & trích xuất metadata/tasks
+    text = clean_vietnamese_transcript(text)
 
     # Ưu tiên Google Gemini API nếu khả dụng và có kết nối Internet
     has_gemini = is_valid_gemini_key(_GEMINI_API_KEY)
@@ -2192,33 +3741,39 @@ async def generate_minutes_and_tasks(
                 secretary_notes=secretary_notes,
             )
             if gemini_result.get("minutes", "").strip():
+                gemini_result["minutes"] = _deduplicate_minutes_lines(gemini_result["minutes"])
+                gemini_result["tasks"] = _sanitize_and_filter_tasks(gemini_result.get("tasks", []), text)
                 gemini_result["engine"] = "gemini"
                 gemini_result["engine_used"] = "gemini"
                 return gemini_result
-            logger.warning("⚠️ Gemini trả về biên bản rỗng, chuyển sang Local Ollama...")
+            logger.error("❌ [Hybrid AI] Gemini trả về biên bản rỗng, chuyển sang Local Ollama / Pure Extractive...")
         except Exception as gemini_err:
-            logger.warning("No WiFi detected. Falling back to Local Whisper & Ollama (%s)", gemini_err)
+            logger.error(
+                "❌ [Hybrid AI] Gemini tổng hợp biên bản thất bại (%s). Chuyển sang Local Ollama / Pure Extractive.\n%s",
+                gemini_err,
+                traceback.format_exc(),
+            )
             if meeting_id > 0:
                 update_progress(meeting_id, engine_used="local")
 
-    # Chạy Local Ollama
-    logger.info("💻 [Hybrid AI] Chạy tạo biên bản bằng Local Ollama / Extractive...")
+    # Chạy Local Ollama / Pure Extractive
+    logger.info("💻 [Hybrid AI] Chạy tạo biên bản bằng Local Ollama / Pure Extractive...")
     if meeting_id > 0:
         update_progress(meeting_id, engine_used="local")
     loop = asyncio.get_running_loop()
     try:
         result = await asyncio.wait_for(
-            loop.run_in_executor(_executor, _run_llm_generation, text, meeting_id),
+            loop.run_in_executor(_executor, _run_llm_generation, text, meeting_id, secretary_notes),
             timeout=float(OLLAMA_TIMEOUT),
         )
     except Exception as exc:
-        logger.warning("⚠️ Local Ollama Timeout hoặc Executor Error: %s. Dùng Extractive ngay...", exc)
+        logger.error("⚠️ Local Ollama Timeout hoặc Executor Error: %s. Dùng Pure Extractive ngay...\n%s", exc, traceback.format_exc())
         chunks = _chunk_transcript(text)
         summaries = [
-            f"### Phần {i + 1}/{len(chunks)}:\n{_extractive_chunk_summary(c)}"
-            for i, c in enumerate(chunks)
+            _clean_map_chunk_output(_extractive_chunk_summary(c, max_sentences=4), max_bullets=4, max_words=150)
+            for c in chunks
         ]
-        fallback_minutes = _format_fallback_minutes(summaries, text)
+        fallback_minutes = _format_fallback_minutes(summaries, text, secretary_notes=secretary_notes)
         fallback_tasks = _rule_based_task_extractor(text)
         result = {
             "minutes": fallback_minutes,
@@ -2226,6 +3781,10 @@ async def generate_minutes_and_tasks(
             "_llm_processing_time_seconds": 0.0,
         }
 
+    result["minutes"] = _deduplicate_minutes_lines(
+        _strip_ungrounded_and_meta_lines(result.get("minutes", ""), text)
+    )
+    result["tasks"] = _sanitize_and_filter_tasks(result.get("tasks", []), text)
     result["engine"] = "local"
     result["engine_used"] = "local"
     return result
@@ -2300,9 +3859,10 @@ async def rewrite_meeting_minutes_and_tasks(
     if template_text and template_text.strip():
         system_instruction = (
             "Bạn là chuyên gia biên tập và thư ký trưởng cao cấp tại Việt Nam.\n"
+            f"{_STRICT_GROUNDING_RULES}\n"
             "BẮT BUỘC viết biên bản tuân thủ CHÍNH XÁC 100% hệ thống đề mục (I, II, III...), "
             "cách kẻ bảng và văn phong của BIỂU MẪU MẪU sau đây. "
-            "Trích xuất thông tin từ Bản gỡ băng để điền vào biểu mẫu này.\n\n"
+            "Trích xuất thông tin có thật từ Bản gỡ băng để điền vào biểu mẫu này.\n\n"
             f"=== BIỂU MẪU MẪU (.DOCX) ===\n{template_text.strip()}\n=== HẾT BIỂU MẪU MẪU ==="
         )
         style_guide = (
@@ -2315,7 +3875,8 @@ async def rewrite_meeting_minutes_and_tasks(
         system_instruction = (
             "Bạn là chuyên gia biên tập và thư ký trưởng cao cấp cho các cơ quan, doanh nghiệp hàng đầu tại Việt Nam. "
             "Nhiệm vụ của bạn là tái cấu trúc văn bản cuộc họp theo đúng định hướng phong cách được yêu cầu, "
-            "đồng thời trích xuất danh sách công việc/chỉ đạo hành động đầy đủ và chính xác."
+            "đồng thời trích xuất danh sách công việc/chỉ đạo hành động đầy đủ và chính xác.\n\n"
+            f"{_STRICT_GROUNDING_RULES}"
         )
 
     user_prompt = f"""Dưới đây là văn bản nội dung cuộc họp / bản gỡ băng:
@@ -2371,7 +3932,7 @@ LƯU Ý BẮT BUỘC:
                             "priority": item.get("priority", "Medium"),
                         })
         except Exception as gemini_err:
-            logger.warning("⚠️ [AI Rewrite] Gemini API gặp lỗi (%s). Chuyển sang Local AI...", gemini_err)
+            logger.error("⚠️ [AI Rewrite] Gemini API gặp lỗi (%s). Chuyển sang Local AI...\n%s", gemini_err, traceback.format_exc())
 
     # Fallback Local nếu chưa có kết quả
     if not minutes_text:
@@ -2387,25 +3948,26 @@ LƯU Ý BẮT BUỘC:
                         tasks_list.append({
                             "title": str(item.get("title")).strip(),
                             "description": item.get("description") or str(item.get("title")).strip(),
-                            "assignee_name": item.get("assignee") or item.get("assignee_name") or "Đơn vị liên quan",
-                            "due_date": item.get("deadline") or item.get("due_date") or "Kế hoạch sắp tới",
+                            "assignee_name": item.get("assignee") or item.get("assignee_name") or NOT_MENTIONED_TEXT,
+                            "due_date": item.get("deadline") or item.get("due_date") or NOT_MENTIONED_TEXT,
                             "priority": item.get("priority", "Medium"),
                         })
         except Exception as local_err:
-            logger.warning("⚠️ [AI Rewrite] Local Ollama gặp lỗi: %s. Chuyển sang Extractive...", local_err)
+            logger.error("⚠️ [AI Rewrite] Local Ollama gặp lỗi: %s. Chuyển sang Pure Extractive...\n%s", local_err, traceback.format_exc())
 
     if not minutes_text:
         chunks = _chunk_transcript(source_text)
-        summaries = [f"### Phần {i + 1}/{len(chunks)}:\n{_extractive_chunk_summary(c)}" for i, c in enumerate(chunks)]
+        summaries = [
+            _clean_map_chunk_output(_extractive_chunk_summary(c, max_sentences=4), max_bullets=4, max_words=150)
+            for c in chunks
+        ]
         minutes_text = _format_fallback_minutes(summaries, source_text)
 
+    minutes_text = _deduplicate_minutes_lines(minutes_text)
+    tasks_list = _sanitize_and_filter_tasks(tasks_list, source_text)
     if len(tasks_list) < 3:
         rule_tasks = _rule_based_task_extractor(source_text)
-        existing_titles = {t["title"].strip().lower() for t in tasks_list}
-        for rt in rule_tasks:
-            if rt["title"].strip().lower() not in existing_titles:
-                tasks_list.append(rt)
-                existing_titles.add(rt["title"].strip().lower())
+        tasks_list = _sanitize_and_filter_tasks(tasks_list + rule_tasks, source_text)
 
     elapsed = time.perf_counter() - start_time
     logger.info("✅ [AI Rewrite] Hoàn tất biên tập (Mode: %s) trong %.2fs", mode_normalized, elapsed)
@@ -2449,8 +4011,8 @@ async def ask_meeting_assistant(
             task_lines.append(f"- Nhiệm vụ {idx}: {t.get('title')} (Phụ trách: {assignee} | Hạn chót: {due} | Trạng thái: {st})")
         context_parts.append("### DANH SÁCH CÔNG VIỆC / CHỈ ĐẠO:\n" + "\n".join(task_lines))
     if transcript and transcript.strip():
-        # Lấy tối đa 16000 ký tự transcript để đảm bảo context
-        context_parts.append(f"### BẢN GỠ BĂNG ÂM THANH GỐC (TRÍCH YẾU):\n{transcript.strip()[:16000]}")
+        # Lấy tối đa 48000 ký tự transcript để không bỏ sót chi tiết cuối cuộc họp (như N2O, Luật Đầu tư...)
+        context_parts.append(f"### BẢN GỠ BĂNG ÂM THANH GỐC (TRÍCH YẾU):\n{transcript.strip()[:48000]}")
 
     full_context = "\n\n".join(context_parts) if context_parts else "Chưa có nội dung biên bản hoặc bản gỡ băng cho cuộc họp này."
 
@@ -2494,7 +4056,7 @@ Hãy trả lời câu hỏi trên một cách chính xác, mạch lạc và bám
                         {"role": "system", "content": system_instruction},
                         {"role": "user", "content": user_prompt[:8000]},
                     ],
-                    options={"temperature": 0.2},
+                    options={"temperature": 0.2, "repeat_penalty": 1.25, "repeat_last_n": 128, "num_predict": 800},
                 ),
             )
             answer_text = res.get("message", {}).get("content", "").strip()
@@ -2519,6 +4081,99 @@ Hãy trả lời câu hỏi trên một cách chính xác, mạch lạc và bám
         "answer": answer_text,
         "engine": engine_used,
     }
+
+
+def parse_decree30_minutes_structure(minutes_text: str | None) -> dict[str, Any]:
+    """
+    Phân tách biên bản thành đúng 3 phần duy nhất chuẩn Nghị định 30 (chống lồng đề mục La Mã kép):
+      - meta: {time, location, chair, secretary, attendees} trích từ Phần I (mặc định '(Chưa đề cập trong bản ghi âm)')
+      - section_1_extra_lines: các dòng bối cảnh bổ sung trong Phần I (nếu có)
+      - section_2_lines: toàn bộ diễn biến thảo luận (không chứa tiêu đề I./II./III.)
+      - section_3_lines: toàn bộ kết luận/chỉ đạo (không chứa tiêu đề III.)
+      - has_roman_structure: True nếu minutes_text đã có cấu trúc I./II./III.
+    """
+    text = (minutes_text or "").strip()
+    meta = {
+        "time": NOT_MENTIONED_TEXT,
+        "location": NOT_MENTIONED_TEXT,
+        "chair": NOT_MENTIONED_TEXT,
+        "secretary": NOT_MENTIONED_TEXT,
+        "attendees": NOT_MENTIONED_TEXT,
+    }
+    if not text:
+        return {
+            "meta": meta,
+            "section_1_extra_lines": [],
+            "section_2_lines": [],
+            "section_3_lines": [],
+            "has_roman_structure": False,
+        }
+
+    re_sec1 = re.compile(r"^(?:#+\s*|\*\*\s*)?I\.\s+", re.IGNORECASE)
+    re_sec2 = re.compile(r"^(?:#+\s*|\*\*\s*)?II\.\s+", re.IGNORECASE)
+    re_sec3 = re.compile(r"^(?:#+\s*|\*\*\s*)?III\.\s+", re.IGNORECASE)
+
+    lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
+    has_roman = any(re_sec1.match(ln) for ln in lines) and any(re_sec2.match(ln) or re_sec3.match(ln) for ln in lines)
+
+    sec1_lines: list[str] = []
+    sec2_lines: list[str] = []
+    sec3_lines: list[str] = []
+
+    if not has_roman:
+        sec2_lines = lines
+    else:
+        current = 0
+        for ln in lines:
+            if re_sec1.match(ln):
+                current = 1
+                continue
+            if re_sec2.match(ln):
+                current = 2
+                continue
+            if re_sec3.match(ln):
+                current = 3
+                continue
+            if current == 1:
+                sec1_lines.append(ln)
+            elif current == 3:
+                sec3_lines.append(ln)
+            else:
+                sec2_lines.append(ln)
+
+    # Bóc tách 5 trường metadata có thật từ Phần I
+    extra_sec1: list[str] = []
+    field_patterns = [
+        ("time", re.compile(r"^(?:[-*•]\s*|\d+\.\s*)?(?:\*\*)?(?:thời\s+gian(?:\s+họp)?)(?:\*\*)?\s*:\s*(.+)$", re.IGNORECASE)),
+        ("location", re.compile(r"^(?:[-*•]\s*|\d+\.\s*)?(?:\*\*)?(?:địa\s+điểm(?:\s*/\s*hình\s+thức)?)(?:\*\*)?\s*:\s*(.+)$", re.IGNORECASE)),
+        ("chair", re.compile(r"^(?:[-*•]\s*|\d+\.\s*)?(?:\*\*)?(?:chủ\s+trì(?:\s+cuộc\s+họp)?|chủ\s+tọa(?:\s+điều\s+hành)?)(?:\*\*)?\s*:\s*(.+)$", re.IGNORECASE)),
+        ("secretary", re.compile(r"^(?:[-*•]\s*|\d+\.\s*)?(?:\*\*)?(?:thư\s+ký(?:\s+ghi\s+biên\s+bản)?)(?:\*\*)?\s*:\s*(.+)$", re.IGNORECASE)),
+        ("attendees", re.compile(r"^(?:[-*•]\s*|\d+\.\s*)?(?:\*\*)?(?:thành\s+phần(?:\s+tham\s+dự)?)(?:\*\*)?\s*:\s*(.+)$", re.IGNORECASE)),
+    ]
+    for ln in sec1_lines:
+        matched_field = False
+        for key, pat in field_patterns:
+            m = pat.match(ln)
+            if m:
+                val = re.sub(r"\*\*(.*?)\*\*", r"\1", m.group(1)).strip()
+                if val:
+                    meta[key] = val
+                matched_field = True
+                break
+        if not matched_field:
+            extra_sec1.append(ln)
+
+    return {
+        "meta": meta,
+        "section_1_extra_lines": extra_sec1,
+        "section_2_lines": sec2_lines,
+        "section_3_lines": sec3_lines,
+        "has_roman_structure": has_roman,
+    }
+
+
+def _strip_md_inline(text: str) -> str:
+    return re.sub(r"\*\*(.*?)\*\*", r"\1", re.sub(r"^#+\s*", "", text)).strip()
 
 
 # ===========================================================================
@@ -2574,14 +4229,18 @@ async def process_audio_pipeline(
                 meeting_id=meeting_id,
             )
             raw_transcript = transcription_result.get("text", "").strip()
-            if not raw_transcript:
-                raise ValueError("Không nhận diện được giọng nói tiếng Việt trong tệp âm thanh.")
+            real_transcript_len = len(_strip_timestamps_for_length_check(raw_transcript))
+            if real_transcript_len < MIN_VALID_TRANSCRIPT_CHARS:
+                raise ValueError(
+                    f"Bản gỡ băng rỗng hoặc quá ngắn ({real_transcript_len} ký tự < {MIN_VALID_TRANSCRIPT_CHARS} ký tự). "
+                    "Không phát hiện đủ nội dung tiếng Việt trong tệp âm thanh."
+                )
             stt_engine = transcription_result.get("engine_used") or (
                 "local" if "local" in str(transcription_result.get("engine", "")) else "gemini"
             )
         except Exception as stt_exc:
             err_msg = str(stt_exc)
-            logger.error("❌ [Background Pipeline] Lỗi STT meeting_id=%d: %s", meeting_id, err_msg, exc_info=True)
+            logger.error("❌ [Background Pipeline] Lỗi STT meeting_id=%d: %s\n%s", meeting_id, err_msg, traceback.format_exc())
             try:
                 await db.refresh(meeting)
                 saved_partial = PROGRESS_STORE.get(meeting_id, {}).get("partial_transcript", "")
@@ -2638,17 +4297,24 @@ async def process_audio_pipeline(
                 "local" if "local" in str(llm_result.get("engine", "")) else "gemini"
             )
         except Exception as llm_exc:
-            logger.warning("⚠️ [Background Pipeline] Lỗi tổng hợp LLM (%s). Kích hoạt Extractive Fallback...", llm_exc)
+            logger.error(
+                "⚠️ [Background Pipeline] Lỗi tổng hợp LLM (%s). Kích hoạt Pure Extractive Fallback...\n%s",
+                llm_exc,
+                traceback.format_exc(),
+            )
             chunks = _chunk_transcript(raw_transcript)
             summaries = [
-                f"### Phần {i + 1}/{len(chunks)}:\n{_extractive_chunk_summary(c)}"
-                for i, c in enumerate(chunks)
+                _clean_map_chunk_output(_extractive_chunk_summary(c, max_sentences=4), max_bullets=4, max_words=150)
+                for c in chunks
             ]
-            minutes_text = _format_fallback_minutes(summaries, raw_transcript)
+            minutes_text = _format_fallback_minutes(summaries, raw_transcript, secretary_notes=secretary_notes)
             extracted_tasks_raw = _rule_based_task_extractor(raw_transcript)
             llm_engine = "local"
 
         engine_used = "local" if (stt_engine == "local" or llm_engine == "local") else "gemini"
+
+        # Tự động chuẩn hóa tiêu đề nếu người dùng đặt tên tạm (vd: 'demo', 'test')
+        resolved_title = infer_meeting_title_if_temporary(meeting.title, minutes_text, raw_transcript)
 
         # BƯỚC 3: Lưu biên bản + tasks & đánh dấu COMPLETED trong DB
         update_progress(
@@ -2660,6 +4326,9 @@ async def process_audio_pipeline(
         )
 
         try:
+            if resolved_title and resolved_title != meeting.title:
+                logger.info("📝 [Background Pipeline] Chuẩn hóa tiêu đề tạm '%s' -> '%s'", meeting.title, resolved_title)
+                meeting.title = resolved_title
             meeting.final_minutes = minutes_text
             meeting.status = MeetingStatus.COMPLETED
             await db.flush()

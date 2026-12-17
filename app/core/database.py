@@ -14,6 +14,7 @@ Kiến trúc:
 
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import AsyncGenerator
 
 from sqlalchemy.ext.asyncio import (
@@ -31,8 +32,9 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Cấu hình đường dẫn database
 # ---------------------------------------------------------------------------
-# File SQLite sẽ được tạo tại thư mục gốc của dự án
-DATABASE_URL = "sqlite+aiosqlite:///./vietmeeting.db"
+# File SQLite nằm tại thư mục gốc của dự án (tương thích mọi ổ đĩa C:\, D:\, E:\)
+BASE_DIR = Path(__file__).resolve().parent.parent.parent
+DATABASE_URL = f"sqlite+aiosqlite:///{(BASE_DIR / 'vietmeeting.db').as_posix()}"
 
 # ---------------------------------------------------------------------------
 # Tạo Async Engine

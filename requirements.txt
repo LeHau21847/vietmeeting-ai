@@ -1,30 +1,33 @@
-# ===================================================
-# VietMeeting AI - Dependencies
-# Python >= 3.10
-# ===================================================
+# ==============================================================================
+# VietMeeting AI - Python Dependencies (Portable Windows Python 3.10 - 3.12)
+# Cài sạch trên mọi máy Windows bằng: pip install -r requirements.txt
+# ==============================================================================
 
-# --- Web Framework ---
+# --- Web Framework & Server ---
 fastapi==0.111.0
 uvicorn[standard]==0.30.1
 
-# --- Database ---
+# --- Async SQLite Database ---
 sqlalchemy==2.0.30
-aiosqlite==0.20.0          # Async SQLite driver for SQLAlchemy
+aiosqlite==0.20.0
 
-# --- Validation & Serialization ---
+# --- Validation & Settings ---
 pydantic==2.7.1
 pydantic-settings==2.3.0
 
-# --- File Upload ---
+# --- HTTP Client, File Upload & Async I/O ---
+httpx>=0.27.0,<0.29.0
 python-multipart==0.0.9
-
-# --- Local AI: Speech-to-Text ---
-faster-whisper==1.0.3
-
-# --- Local AI: LLM via Ollama ---
-ollama==0.2.0
-
-# --- Utilities ---
+aiofiles==23.2.1
 python-dotenv==1.0.1
-aiofiles==23.2.1            # Async file I/O
-python-docx>=1.1.2          # Custom Word (.docx) Template Learner
+
+# --- Audio Processing (PyAV Multi-Chunk Slicing) ---
+av>=12.0.0
+
+# --- Local Offline AI (Faster-Whisper + Silero VAD ONNX + Ollama Client) ---
+faster-whisper==1.0.3
+onnxruntime>=1.17.0
+ollama>=0.2.0
+
+# --- Document Template Learner (.docx) ---
+python-docx>=1.1.2
